@@ -238,6 +238,7 @@ bool EdenProcessor::loadSampleFromBuffer (const juce::AudioBuffer<float>& b, dou
     if (b.getNumChannels() > 1) s->r.assign (b.getReadPointer (1), b.getReadPointer (1) + n);
     else s->r = s->l;
     for (auto* v : { &s->l, &s->r }) for (auto& x : *v) if (! std::isfinite (x)) x = 0.0f;
+    s->pitch = edn::detectPitch (s->l, s->r, sampleRate); // message thread, once per load
 
     // keep a FLAC copy so the sample is saved inside the project
     juce::MemoryBlock flac;

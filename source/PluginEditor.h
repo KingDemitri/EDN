@@ -124,10 +124,10 @@ private:
     void loadFile (const juce::File&);
     EdenProcessor& proc;
     juce::TextButton load { "Load" }, clear { "Clear" };
-    ParamToggle loop, excite;
-    Knob level;
+    ParamToggle loop, excite, match;
+    Knob level, tune;
     std::vector<float> peaks;
-    juce::String name;
+    juce::String name, pitchText;
     bool dragOver = false;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::Rectangle<int> waveArea;

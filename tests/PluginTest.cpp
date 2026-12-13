@@ -162,6 +162,85 @@ static void testSampleExcite()
     CHECK (p->currentSample() == nullptr, "clearing the sample works");
 }
 
+static AudioBuffer<float> makeTone (double hz, double sr, double seconds, bool saw)
+{
+    AudioBuffer<float> b (2, (int) (seconds * sr));
+    for (int i = 0; i < b.getNumSamples(); ++i)
+    {
+        const double t = i / sr, ph = std::fmod (hz * t, 1.0);
+        double v = saw ? (2.0 * ph - 1.0) * 0.5 : 0.0;
+        if (! saw) for (int k = 1; k <= 6; ++k) v += std::sin (2 * MathConstants<double>::pi * hz * k * t) * 0.4 / k;
+        v *= std::exp (-t / 0.8);
+        b.setSample (0, i, (float) v); b.setSample (1, i, (float) v);
+    }
+    return b;
+}
+
+// one held note through Panel IV alone; returns the pitch Eden's own detector hears in the output
+static float playedPitch (EdenProcessor& p, int note)
+{
+    const double sr = 48000;
+    AudioBuffer<float> buf (2, 512);
+    std::vector<float> L, R;
+    for (int pos = 0; pos < (int) (1.0 * sr); pos += 512)
+    {
+        MidiBuffer m;
+        if (pos == 0) m.addEvent (MidiMessage::noteOn (1, note, (uint8) 100), 0);
+        buf.clear();
+        p.processBlock (buf, m);
+        for (int i = 0; i < 512; ++i) { L.push_back (buf.getSample (0, i)); R.push_back (buf.getSample (1, i)); }
+    }
+    MidiBuffer off; off.addEvent (MidiMessage::allNotesOff (1), 0); buf.clear(); p.processBlock (buf, off);
+    run (p, 0.5, sr, 512, nullptr, false);
+    return edn::detectPitch (L, R, sr).hz;
+}
+
+static float centsBetween (float a, float b) { return 1200.0f * std::log2 (std::max (a, 1.0f) / std::max (b, 1.0f)); }
+
+static void testPitchMatch()
+{
+    if (eden::isFx) return;
+    // the detector itself
+    const auto d4 = makeTone (293.66, 44100, 1.5, false);
+    std::vector<float> l (d4.getReadPointer (0), d4.getReadPointer (0) + d4.getNumSamples()), r = l;
+    const auto pd = edn::detectPitch (l, r, 44100);
+    CHECK (pd.pitched && std::abs (centsBetween (pd.hz, 293.66f)) < 10.0f, "detects a D tone's pitch (" + String (pd.hz, 2) + " Hz)");
+    const auto lowSaw = makeTone (98.0, 48000, 1.5, true);
+    std::vector<float> l2 (lowSaw.getReadPointer (0), lowSaw.getReadPointer (0) + lowSaw.getNumSamples());
+    const auto ps = edn::detectPitch (l2, l2, 48000);
+    CHECK (ps.pitched && std::abs (centsBetween (ps.hz, 98.0f)) < 10.0f, "detects a low saw's pitch (" + String (ps.hz, 2) + " Hz)");
+    Random rnd (3);
+    std::vector<float> nz (48000);
+    for (auto& x : nz) x = rnd.nextFloat() * 2 - 1;
+    const auto pn = edn::detectPitch (nz, nz, 48000);
+    CHECK (! pn.pitched, "white noise is reported as having no clear pitch");
+    const auto tap = makeTap (48000);
+    std::vector<float> lt (tap.getReadPointer (0), tap.getReadPointer (0) + tap.getNumSamples()), rt (tap.getReadPointer (1), tap.getReadPointer (1) + tap.getNumSamples());
+    const auto ptap = edn::detectPitch (lt, rt, 48000);
+    CHECK (ptap.hz > 0.0f && std::abs (centsBetween (ptap.hz, 730.0f)) < 50.0f, "finds a tap's ringing tone (" + String (ptap.hz, 1) + " Hz, pitched " + String ((int) ptap.pitched) + ")");
+
+    // playback through the plugin
+    auto p = make();
+    p->loadSampleFromBuffer (makeTone (293.66, 48000, 1.5, false), 48000, "D tone");
+    for (auto* id : { "strings", "springs", "plates" }) p->setParam (id, 0.0f);
+    for (int a = 0; a < 3; ++a) p->setParam (eden::alterId (a, "on"), 0.0f);
+    p->setParam ("sample", 100.0f);
+    p->setParam ("smpExcite", 0.0f);
+    p->setParam ("smpMatch", 1.0f);
+    const float c5 = 261.63f;
+    const float on = playedPitch (*p, 60);
+    CHECK (std::abs (centsBetween (on, c5)) < 15.0f, "Pitch Match on: a D sample played on C5 sounds as C (" + String (on, 1) + " Hz)");
+    const float onG = playedPitch (*p, 67);
+    CHECK (std::abs (centsBetween (onG, c5 * 1.4983f)) < 15.0f, "Pitch Match on: G5 sounds as G (" + String (onG, 1) + " Hz)");
+    p->setParam ("smpMatch", 0.0f);
+    const float off = playedPitch (*p, 60);
+    CHECK (std::abs (centsBetween (off, 293.66f)) < 15.0f, "Pitch Match off: C5 plays the sample as recorded (" + String (off, 1) + " Hz)");
+    p->setParam ("smpMatch", 1.0f);
+    p->setParam ("smpTune", 2.0f);
+    const float tuned = playedPitch (*p, 60);
+    CHECK (std::abs (centsBetween (tuned, 293.66f)) < 15.0f, "Tune +2 st moves it up two semitones (" + String (tuned, 1) + " Hz)");
+}
+
 static void testNullAndBypass()
 {
     if (! eden::isFx) return;
@@ -509,6 +588,7 @@ int main (int argc, char** argv)
     testHelpCoverage();
     testPlays();
     testSampleExcite();
+    testPitchMatch();
     testNullAndBypass();
     testStateRoundTrip();
     testEditor (outDir);

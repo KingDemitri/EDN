@@ -1,6 +1,7 @@
 // Eden garden panels: Strings, Springs, Plates and the Sample panel, as MIDI voices.
 #pragma once
 #include "EdnDsp.h"
+#include "EdnPitch.h"
 #include <memory>
 
 namespace edn
@@ -11,6 +12,7 @@ struct SampleData
 {
     std::vector<float> l, r;
     double sampleRate = 48000.0;
+    PitchInfo pitch; // filled in when the sample loads
     size_t length() const { return l.size(); }
 };
 
@@ -25,6 +27,8 @@ struct PanelParams
     float material = 0.5f;   // plates: 0 wood .. 1 brass
     int sampleExcite = 1;
     int sampleLoop = 0;
+    int sampleMatch = 1;     // shift the sample so its detected pitch lands on the played note (within half an octave)
+    float sampleTune = 0.0f; // manual offset, semitones
 };
 
 // Karplus-Strong style wire with stiffness (dispersion) and fine tuning.
@@ -223,7 +227,7 @@ public:
         if (sample && sample->length() > 16)
         {
             v->spos = 0.0;
-            v->sstep = std::pow (2.0, ((double) note - 60.0) / 12.0) * sample->sampleRate / (double) sr;
+            v->sstep = sampleStep (note, p);
             v->sPlaying = true;
         }
         else v->sPlaying = false;
@@ -249,9 +253,12 @@ public:
         const float gStr = p.strings * p.strings, gSpr = p.springs * p.springs;
         const float gPla = p.plates * p.plates, gSmp = p.sample * p.sample;
 
+        const bool retune = smp != nullptr && (changed (p.sampleTune, lastTune) || p.sampleMatch != lastMatch);
+        lastTune = p.sampleTune; lastMatch = p.sampleMatch;
         for (auto& v : voices)
         {
             if (! v.active) continue;
+            if (retune && v.sPlaying) v.sstep = sampleStep (v.note, p);
             v.env.set (p.attack, p.release, sr);
             const bool cont = (v.excite == kBow || v.excite == kWind);
             const float hard = p.hardness;
@@ -380,6 +387,15 @@ public:
     }
 
 private:
+    // playback speed for a note: C5 (MIDI 60) plays the sample as recorded, unless Pitch Match moves it onto the key
+    double sampleStep (int note, const PanelParams& p) const
+    {
+        if (! sample) return 1.0;
+        double semis = (double) note - 60.0 + (double) clampf (p.sampleTune, -24.0f, 24.0f);
+        if (p.sampleMatch) semis -= (double) sample->pitch.offsetFromC();
+        return std::pow (2.0, semis / 12.0) * sample->sampleRate / (double) sr;
+    }
+
     void tuneVoice (Voice& v, const PanelParams& p)
     {
         // Level trims measured per panel and excite mode (see tools/levels), so every
@@ -421,6 +437,7 @@ private:
     Voice voices[kVoices];
     uint64_t ageCounter = 0;
     std::shared_ptr<const SampleData> sample;
-    float lastDecay = -1.0f, lastMaterial = -1.0f, lastHard = -1.0f;
+    float lastDecay = -1.0f, lastMaterial = -1.0f, lastHard = -1.0f, lastTune = 0.0f;
+    int lastMatch = 1;
 };
 } // namespace edn

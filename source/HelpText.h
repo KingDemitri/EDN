@@ -21,6 +21,8 @@ inline const std::map<juce::String, juce::String>& table()
         { "material", "Plates only. Low = wood (short, warm knock). High = brass (long, rich, bell-like ring)." },
         { "smpExcite", "On: your sample physically rings the Strings, Springs and Plates, like tapping the real garden. Off: the sample just plays alongside them." },
         { "smpLoop", "Loops the sample while the key is held. Off plays it once." },
+        { "smpMatch", "On: Eden finds the sample's pitch (or its strongest tone, for taps and scrapes) and shifts it by up to half an octave so it lands on the key you play. Then the sample and the strings, springs and plates it rings are in tune. Off: C5 plays the sample exactly as recorded." },
+        { "smpTune", "Shifts the sample up or down in semitones. Use it if Pitch Match guessed wrong, or to tune by ear. Double-click to reset." },
         // mic / input
         { "micGain", "Preamp gain. 0% mutes, 100% is unity, up to 400% drives it hot (watch the PEAK light)." },
         { "micDrive", "Preamp crunch: a starved, gritty saturation before the Alters. 0% is clean." },
@@ -51,7 +53,7 @@ inline const std::map<juce::String, juce::String>& table()
         { "ui.next", "Next preset." },
         { "ui.help", "Turns these hover tips on or off." },
         { "ui.load", "Load a sound file (WAV, AIFF, FLAC, MP3, OGG) into Panel IV. You can also drag a file onto the panel." },
-        { "ui.wave", "The loaded sample. Drag a sound file here to replace it." },
+        { "ui.wave", "The loaded sample, with the pitch Eden found in it (bottom left). Drag a sound file here to replace it." },
         { "ui.clear", "Removes the sample from Panel IV." },
         { "ui.micPeak", "Lights up red when the preamp is clipping. Turn Mic Gain down if it stays lit." },
         { "ui.alterPeak", "Lights up red when this Alter's input is clipping. Turn its Gain down if it stays lit." },

@@ -68,6 +68,8 @@ inline const std::vector<ParamDef>& paramTable()
             fl ("material", "Material", 0, 100, 50, 0, "%", [] (P& p, float x) { p.panels.material = x / 100; });
             ch ("smpExcite", "Sample Excite", offOn(), 1, [idx] (P& p, float x) { p.panels.sampleExcite = idx (x); });
             ch ("smpLoop", "Sample Loop", offOn(), 0, [idx] (P& p, float x) { p.panels.sampleLoop = idx (x); });
+            ch ("smpMatch", "Pitch Match", offOn(), 1, [idx] (P& p, float x) { p.panels.sampleMatch = idx (x); });
+            fl ("smpTune", "Sample Tune", -12.0f, 12.0f, 0.0f, 0, "st", [] (P& p, float x) { p.panels.sampleTune = x; });
         }
 
         // ---- contact mic / input stage

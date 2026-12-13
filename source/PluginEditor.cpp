@@ -336,14 +336,16 @@ void AlterPanel::tick()
 
 // ------------------------------------------------------------ sample panel (IV)
 SamplePanel::SamplePanel (EdenProcessor& p)
-    : proc (p), loop (p.apvts, "smpLoop", "Loop"), excite (p.apvts, "smpExcite", "Excite"), level (p.apvts, "sample", "Sample")
+    : proc (p), loop (p.apvts, "smpLoop", "Loop"), excite (p.apvts, "smpExcite", "Excite"), match (p.apvts, "smpMatch", "Match"),
+      level (p.apvts, "sample", "Sample"), tune (p.apvts, "smpTune", "Tune")
 {
     setTooltip (edenhelp::helpFor ("ui.wave"));
     load.setTooltip (edenhelp::helpFor ("ui.load"));
     clear.setTooltip (edenhelp::helpFor ("ui.clear"));
     load.onClick = [this] { openLoadDialog(); };
     clear.onClick = [this] { proc.clearSample(); refresh(); };
-    for (Component* c : std::initializer_list<Component*> { &load, &clear, &loop, &excite, &level }) addAndMakeVisible (c);
+    tune.slider.getProperties().set ("copper", true);
+    for (Component* c : std::initializer_list<Component*> { &load, &clear, &loop, &excite, &match, &level, &tune }) addAndMakeVisible (c);
     refresh();
 }
 
@@ -351,8 +353,19 @@ void SamplePanel::refresh()
 {
     name = proc.sampleName();
     peaks.clear();
+    pitchText.clear();
     if (auto s = proc.currentSample())
     {
+        if (s->pitch.hz > 0.0f)
+        {
+            int oct = 0; float cents = 0.0f;
+            const String letter = edn::noteNameFL (s->pitch.hz, oct, cents); // sets oct and cents: call it first
+            const String note = letter + String (oct);
+            const String c = (cents >= 0 ? "+" : "") + String (roundToInt (cents)) + " c";
+            pitchText = s->pitch.pitched ? "Pitch: " + note + " " + c
+                                         : "Tone: " + note + " " + c + "  (no clear pitch: strongest tone)";
+        }
+        else pitchText = "No pitch found";
         const int cols = 240;
         const size_t n = s->length();
         peaks.resize ((size_t) cols, 0.0f);
@@ -392,20 +405,24 @@ void SamplePanel::paint (Graphics& g)
     }
     g.setColour (pal::text); g.setFont (pal::font (13.0f, true));
     g.drawText (name, waveArea.reduced (8, 4), Justification::topLeft);
+    g.setColour (pal::copperHi); g.setFont (pal::font (12.5f, true));
+    g.drawText (pitchText, waveArea.reduced (8, 4), Justification::bottomLeft);
 }
 
 void SamplePanel::resized()
 {
     auto r = getLocalBounds();
-    auto right = r.removeFromRight (92);
-    level.setBounds (right.removeFromTop (right.getHeight() - 4));
+    auto right = r.removeFromRight (172);
+    level.setBounds (right.removeFromLeft (86));
+    tune.setBounds (right);
     r.removeFromRight (8);
     auto bottom = r.removeFromBottom (30);
-    const int bw = (bottom.getWidth() - 12) / 4;
+    const int bw = (bottom.getWidth() - 16) / 5;
     load.setBounds (bottom.removeFromLeft (bw)); bottom.removeFromLeft (4);
     clear.setBounds (bottom.removeFromLeft (bw)); bottom.removeFromLeft (4);
     loop.setBounds (bottom.removeFromLeft (bw)); bottom.removeFromLeft (4);
-    excite.setBounds (bottom);
+    excite.setBounds (bottom.removeFromLeft (bw)); bottom.removeFromLeft (4);
+    match.setBounds (bottom);
     r.removeFromBottom (6);
     waveArea = r;
 }
