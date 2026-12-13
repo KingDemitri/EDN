@@ -1,0 +1,6 @@
+build/
+testout/
+renders/
+*.wav
+*.mp3
+.DS_Store

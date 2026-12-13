@@ -1,0 +1,486 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+// ================================================================ settings shared by all instances
+namespace
+{
+juce::CriticalSection settingsLock;
+juce::PropertiesFile& settingsFile()
+{
+    static juce::PropertiesFile f (EdenSettings::folder().getChildFile ("settings.xml"),
+                                   [] { juce::PropertiesFile::Options o; o.storageFormat = juce::PropertiesFile::storeAsXML; o.millisecondsBeforeSaving = 0; return o; }());
+    return f;
+}
+const char* presetExt() { return eden::isFx ? ".ednfx" : ".eden"; }
+} // namespace
+
+namespace EdenSettings
+{
+juce::File folder() { return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("Eden"); }
+juce::File presetsFolder() { auto f = folder().getChildFile (eden::isFx ? "Presets FX" : "Presets"); f.createDirectory(); return f; }
+bool helpTips() { const juce::ScopedLock l (settingsLock); return settingsFile().getBoolValue ("helpTips", true); }
+void setHelpTips (bool b) { const juce::ScopedLock l (settingsLock); settingsFile().setValue ("helpTips", b); }
+float defaultScale()
+{
+    const juce::ScopedLock l (settingsLock);
+    return (float) juce::jlimit (0.6, 1.5, settingsFile().getDoubleValue (eden::isFx ? "defaultScaleFx" : "defaultScale", 1.0));
+}
+void setDefaultScale (float s) { const juce::ScopedLock l (settingsLock); settingsFile().setValue (eden::isFx ? "defaultScaleFx" : "defaultScale", s); }
+} // namespace EdenSettings
+
+// ================================================================ parameters
+static juce::AudioProcessorValueTreeState::ParameterLayout makeLayout()
+{
+    juce::AudioProcessorValueTreeState::ParameterLayout layout;
+    for (auto& d : eden::paramTable())
+    {
+        const juce::ParameterID pid { d.id, 1 };
+        const float def = eden::defaultFor (d);
+        if (d.kind == ParamDef::Choice)
+            layout.add (std::make_unique<juce::AudioParameterChoice> (pid, d.name, d.choices, (int) def));
+        else
+        {
+            juce::NormalisableRange<float> r (d.lo, d.hi);
+            if (d.centre > 0) r.setSkewForCentre (d.centre);
+            layout.add (std::make_unique<juce::AudioParameterFloat> (pid, d.name, r, def,
+                juce::AudioParameterFloatAttributes().withLabel (d.unit)));
+        }
+    }
+    return layout;
+}
+
+juce::AudioProcessor::BusesProperties EdenProcessor::makeBuses()
+{
+    if (eden::isFx)
+        return juce::AudioProcessor::BusesProperties()
+            .withInput ("Input", juce::AudioChannelSet::stereo(), true)
+            .withOutput ("Output", juce::AudioChannelSet::stereo(), true);
+    return juce::AudioProcessor::BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true);
+}
+
+EdenProcessor::EdenProcessor()
+    : AudioProcessor (makeBuses()), apvts (*this, nullptr, "PARAMS", makeLayout())
+{
+    for (auto& d : eden::paramTable())
+    {
+        if (d.id == "bypass") { bypassParam = apvts.getParameter ("bypass"); bypassRaw = apvts.getRawParameterValue ("bypass"); continue; }
+        defs.push_back (&d);
+        raw.push_back (apvts.getRawParameterValue (d.id));
+    }
+    formats.registerBasicFormats();
+    editorScale = EdenSettings::defaultScale(); // a saved project overrides this
+}
+
+EdenProcessor::~EdenProcessor()
+{
+    *alive = false;
+}
+
+bool EdenProcessor::isBusesLayoutSupported (const BusesLayout& l) const
+{
+    const auto out = l.getMainOutputChannelSet();
+    if (out != juce::AudioChannelSet::stereo() && out != juce::AudioChannelSet::mono()) return false;
+    if (eden::isFx) return l.getMainInputChannelSet() == out;
+    return l.getMainInputChannelSet().isDisabled();
+}
+
+void EdenProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+{
+    sr = sampleRate;
+    const int block = std::max (32, samplesPerBlock);
+    engine.prepare (sampleRate, std::min (block, 2048));
+    dry.setSize (2, block);
+    bypassMix = (bypassRaw != nullptr && bypassRaw->load() > 0.5f) ? 1.0f : 0.0f;
+    const juce::SpinLock::ScopedLockType l (sampleLock);
+    engine.getPanels().setSample (pendingSample);
+    sampleDirty = false;
+}
+
+edn::Params EdenProcessor::snapshotParams() const
+{
+    edn::Params p;
+    for (size_t i = 0; i < defs.size(); ++i) defs[i]->apply (p, raw[i]->load());
+    return p;
+}
+
+void EdenProcessor::playUiNote (int note, bool on)
+{
+    int s1, z1, s2, z2;
+    uiNoteFifo.prepareToWrite (1, s1, z1, s2, z2);
+    if (z1 > 0) uiNotes[(size_t) s1] = { note, on };
+    else if (z2 > 0) uiNotes[(size_t) s2] = { note, on };
+    uiNoteFifo.finishedWrite (z1 + z2);
+}
+
+// ================================================================ audio
+void EdenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    juce::ScopedNoDenormals nd;
+    const int n = buffer.getNumSamples();
+    if (n <= 0) return;
+    for (size_t i = 0; i < defs.size(); ++i) defs[i]->apply (params, raw[i]->load());
+
+    // a new sample from the message thread
+    if (sampleDirty.load())
+    {
+        const juce::SpinLock::ScopedTryLockType l (sampleLock);
+        if (l.isLocked()) { engine.getPanels().setSample (pendingSample); sampleDirty = false; }
+    }
+
+    float bpm = 120.0f;
+    if (auto* ph = getPlayHead())
+        if (auto pos = ph->getPosition())
+            if (auto b = pos->getBpm()) bpm = (float) *b;
+
+    const int numCh = buffer.getNumChannels();
+    float* L = buffer.getWritePointer (0);
+    float* R = numCh > 1 ? buffer.getWritePointer (1) : L;
+
+    if (eden::isFx)
+    {
+        if (dry.getNumSamples() < n) dry.setSize (2, n, false, false, true); // only if the host broke its promise
+        dry.copyFrom (0, 0, L, n);
+        dry.copyFrom (1, 0, R, n);
+        engine.process (dry.getReadPointer (0), dry.getReadPointer (1), L, R, n, params, bpm);
+
+        // bypass: crossfade (~20 ms) to the untouched input (no latency to align)
+        const float target = (bypassRaw != nullptr && bypassRaw->load() > 0.5f) ? 1.0f : 0.0f;
+        const float step = 1.0f / (0.02f * (float) sr);
+        if (target > 0.5f && bypassMix >= 1.0f)
+        {
+            juce::FloatVectorOperations::copy (L, dry.getReadPointer (0), n);
+            if (R != L) juce::FloatVectorOperations::copy (R, dry.getReadPointer (1), n);
+        }
+        else if (bypassMix > 0.0f || target > 0.5f)
+        {
+            const float* dl = dry.getReadPointer (0);
+            const float* dr = dry.getReadPointer (1);
+            for (int i = 0; i < n; ++i)
+            {
+                bypassMix = target > bypassMix ? std::min (target, bypassMix + step) : std::max (target, bypassMix - step);
+                L[i] = L[i] * (1.0f - bypassMix) + dl[i] * bypassMix;
+                if (R != L) R[i] = R[i] * (1.0f - bypassMix) + dr[i] * bypassMix;
+            }
+        }
+    }
+    else
+    {
+        // instrument: split the block at each MIDI event
+        int pos = 0;
+        auto renderTo = [&] (int end)
+        {
+            if (end > pos) engine.process (nullptr, nullptr, L + pos, R + pos, end - pos, params, bpm);
+            pos = end;
+        };
+        {   // clicks on the editor's audition key
+            int s1, z1, s2, z2;
+            uiNoteFifo.prepareToRead (uiNoteFifo.getNumReady(), s1, z1, s2, z2);
+            for (int i = 0; i < z1 + z2; ++i)
+            {
+                const auto& e = uiNotes[(size_t) (i < z1 ? s1 + i : s2 + i - z1)];
+                if (e.second) engine.noteOn (e.first, 0.8f, params); else engine.noteOff (e.first);
+            }
+            uiNoteFifo.finishedRead (z1 + z2);
+        }
+        for (const auto m : midi)
+        {
+            const auto msg = m.getMessage();
+            renderTo (juce::jlimit (pos, n, m.samplePosition));
+            if (msg.isNoteOn()) engine.noteOn (msg.getNoteNumber(), msg.getFloatVelocity(), params);
+            else if (msg.isNoteOff()) engine.noteOff (msg.getNoteNumber());
+            else if (msg.isAllNotesOff() || msg.isAllSoundOff()) engine.allNotesOff();
+        }
+        renderTo (n);
+        midi.clear();
+    }
+    if (numCh == 1) { /* mono out: engine wrote L twice; nothing else to do */ }
+    for (int ch = 2; ch < numCh; ++ch) buffer.clear (ch, 0, n);
+
+    micPeak = std::max (micPeak.load() * 0.9f, engine.micPeak);
+    for (int a = 0; a < 3; ++a) alterPeak[a] = std::max (alterPeak[a].load() * 0.9f, engine.alterPeak (a));
+    tailSec = engine.tailSeconds (params);
+}
+
+// ================================================================ parameters by id
+void EdenProcessor::setParam (const juce::String& id, float plainValue)
+{
+    if (auto* p = apvts.getParameter (id))
+        p->setValueNotifyingHost (p->convertTo0to1 (plainValue));
+}
+
+float EdenProcessor::getParam (const juce::String& id) const
+{
+    if (auto* v = apvts.getRawParameterValue (id)) return v->load();
+    return 0.0f;
+}
+
+// ================================================================ Panel IV sample
+juce::String EdenProcessor::loadSample (const juce::File& f)
+{
+    std::unique_ptr<juce::AudioFormatReader> r (formats.createReaderFor (f));
+    if (r == nullptr) return "Can't read " + f.getFileName();
+    const double sec = (double) r->lengthInSamples / r->sampleRate;
+    if (sec > 60.0) return f.getFileName() + " is longer than 60 seconds";
+    if (sec < 0.01) return f.getFileName() + " is too short";
+    juce::AudioBuffer<float> b ((int) std::min (2u, std::max (1u, r->numChannels)), (int) r->lengthInSamples);
+    r->read (&b, 0, (int) r->lengthInSamples, 0, true, b.getNumChannels() > 1);
+    if (! loadSampleFromBuffer (b, r->sampleRate, f.getFileNameWithoutExtension())) return "Couldn't load " + f.getFileName();
+    return {};
+}
+
+bool EdenProcessor::loadSampleFromBuffer (const juce::AudioBuffer<float>& b, double sampleRate, const juce::String& name)
+{
+    if (b.getNumSamples() < 16 || sampleRate < 1000.0) return false;
+    auto s = std::make_shared<edn::SampleData>();
+    s->sampleRate = sampleRate;
+    const int n = b.getNumSamples();
+    s->l.assign (b.getReadPointer (0), b.getReadPointer (0) + n);
+    if (b.getNumChannels() > 1) s->r.assign (b.getReadPointer (1), b.getReadPointer (1) + n);
+    else s->r = s->l;
+    for (auto* v : { &s->l, &s->r }) for (auto& x : *v) if (! std::isfinite (x)) x = 0.0f;
+
+    // keep a FLAC copy so the sample is saved inside the project
+    juce::MemoryBlock flac;
+    {
+        auto os = std::make_unique<juce::MemoryOutputStream> (flac, false);
+        std::unique_ptr<juce::OutputStream> stream (os.release());
+        juce::FlacAudioFormat fmt;
+        const double wr = juce::jlimit (8000.0, 192000.0, sampleRate);
+        if (auto w = fmt.createWriterFor (stream, juce::AudioFormatWriterOptions{}.withSampleRate (wr)
+                                                     .withNumChannels (b.getNumChannels() > 1 ? 2 : 1).withBitsPerSample (24)))
+            w->writeFromAudioSampleBuffer (b, 0, n);
+    }
+    {
+        const juce::ScopedLock l (stateLock);
+        sampleFlac = std::move (flac);
+        sampleFileName = name;
+    }
+    pushSampleToAudio (s);
+    ++stateVersion;
+    return true;
+}
+
+void EdenProcessor::clearSample()
+{
+    {
+        const juce::ScopedLock l (stateLock);
+        sampleFlac.reset();
+        sampleFileName.clear();
+    }
+    pushSampleToAudio (nullptr);
+    ++stateVersion;
+}
+
+void EdenProcessor::pushSampleToAudio (std::shared_ptr<const edn::SampleData> s)
+{
+    {
+        const juce::SpinLock::ScopedLockType l (sampleLock);
+        if (ownedSample) retired.push_back (ownedSample); // the audio thread may still be using it
+        ownedSample = s;
+        pendingSample = s;
+        sampleDirty = true;
+    }
+    collectGarbage();
+}
+
+void EdenProcessor::collectGarbage()
+{
+    // a retired sample nobody else holds (use_count 1) is no longer used by the audio thread
+    const juce::SpinLock::ScopedLockType l (sampleLock);
+    retired.erase (std::remove_if (retired.begin(), retired.end(),
+                                   [] (const std::shared_ptr<const edn::SampleData>& p) { return p.use_count() <= 1; }),
+                   retired.end());
+}
+
+juce::String EdenProcessor::sampleName() const
+{
+    const juce::ScopedLock l (stateLock);
+    return sampleFileName;
+}
+
+std::shared_ptr<const edn::SampleData> EdenProcessor::currentSample() const
+{
+    const juce::SpinLock::ScopedLockType l (sampleLock);
+    return ownedSample;
+}
+
+// ================================================================ presets
+const std::vector<EdenProcessor::FactoryPreset>& EdenProcessor::factoryPresets()
+{
+    // values are plain parameter values, applied on top of the defaults
+    static const std::vector<FactoryPreset> instrument = {
+        { "Plucked Garden", "First Light", { { "outGain", 1.5f } } },
+        { "Plucked Garden", "Harp Wires", { { "outGain", -1.0f }, { "strings", 90 }, { "springs", 20 }, { "plates", 20 }, { "hardness", 45 }, { "decay", 5 },
+                                            { "a1_mode", 1 }, { "a1_mix", 35 }, { "a1_x", 40 }, { "a1_y", 45 }, { "a2_mix", 30 } } },
+        { "Plucked Garden", "Kalimba Box", { { "outGain", 6.5f }, { "strings", 30 }, { "springs", 0 }, { "plates", 90 }, { "material", 15 }, { "excite", 1 },
+                                             { "hardness", 65 }, { "decay", 1.5f }, { "a1_mode", 5 }, { "a1_x", 79 }, { "a1_y", 40 }, { "a1_mix", 25 },
+                                             { "a2_x", 40 }, { "a2_mix", 25 } } },
+        { "Plucked Garden", "Glass Harp", { { "strings", 85 }, { "springs", 35 }, { "plates", 25 }, { "material", 90 }, { "hardness", 80 },
+                                            { "decay", 7 }, { "a1_mode", 3 }, { "a1_x", 70 }, { "a1_y", 45 }, { "a1_mix", 35 },
+                                            { "a2_mode", 2 }, { "a2_x", 55 }, { "a2_mix", 30 } } },
+        { "Bowed and Blown", "Bowed Brass", { { "outGain", -1.0f }, { "excite", 2 }, { "plates", 90 }, { "material", 85 }, { "strings", 40 }, { "springs", 30 },
+                                              { "attack", 300 }, { "release", 2.5f }, { "a1_on", 0 }, { "a2_mode", 3 }, { "a2_x", 70 }, { "a2_y", 50 },
+                                              { "a2_mix", 40 }, { "a3_on", 1 }, { "a3_mode", 2 }, { "a3_mix", 30 }, { "routing", 1 } } },
+        { "Bowed and Blown", "Wind Garden", { { "outGain", 0.5f }, { "excite", 3 }, { "strings", 60 }, { "springs", 60 }, { "plates", 50 }, { "attack", 600 },
+                                              { "release", 3 }, { "a1_mode", 1 }, { "a1_mix", 40 }, { "a2_x", 85 }, { "a2_mix", 45 } } },
+        { "Bowed and Blown", "Drone Field", { { "outGain", 3.0f }, { "excite", 2 }, { "decay", 12 }, { "release", 5 }, { "attack", 1200 }, { "a3_on", 1 },
+                                              { "a3_mode", 1 }, { "a3_x", 92 }, { "a3_mix", 45 }, { "a1_x", 60 }, { "a1_y", 70 }, { "a1_mix", 30 },
+                                              { "a2_mode", 3 }, { "a2_mix", 35 } } },
+        { "Metal and Springs", "Coil Twang", { { "outGain", -3.0f }, { "springs", 95 }, { "strings", 20 }, { "plates", 0 }, { "hardness", 70 },
+                                               { "a1_mode", 4 }, { "a1_mix", 40 }, { "a1_x", 35 }, { "a1_y", 50 }, { "a1_filter", 55 }, { "a2_mix", 25 } } },
+        { "Metal and Springs", "Struck Rods", { { "outGain", -3.0f }, { "excite", 1 }, { "springs", 80 }, { "plates", 50 }, { "strings", 30 }, { "material", 80 },
+                                                { "hardness", 80 }, { "decay", 6 }, { "a1_on", 0 }, { "a2_x", 70 }, { "a2_mix", 35 } } },
+        { "Metal and Springs", "Scrap Bells", { { "outGain", -5.0f }, { "excite", 1 }, { "springs", 70 }, { "plates", 70 }, { "strings", 20 }, { "material", 100 },
+                                                { "micDrive", 40 }, { "a1_mode", 4 }, { "a1_mix", 30 }, { "a1_x", 50 }, { "a1_y", 30 } } },
+        { "Alter Worlds", "Reverse Bloom", { { "outGain", 1.0f }, { "a3_on", 1 }, { "a3_mode", 3 }, { "a3_mix", 55 }, { "a3_x", 45 }, { "a3_y", 55 },
+                                             { "a1_mode", 1 }, { "a1_mix", 35 }, { "a2_mix", 40 } } },
+        { "Alter Worlds", "Stretched Time", { { "outGain", 2.0f }, { "a3_on", 1 }, { "a3_mode", 4 }, { "a3_mix", 60 }, { "a3_x", 70 }, { "a3_y", 60 },
+                                              { "a1_on", 0 }, { "a2_mix", 35 } } },
+        { "Alter Worlds", "Low Clock Haze", { { "outGain", 2.5f }, { "a1_clock", 40 }, { "a1_mix", 40 }, { "a1_y", 65 }, { "a2_clock", 55 }, { "a2_mix", 40 } } },
+        { "Alter Worlds", "Shimmer Cathedral", { { "outGain", 2.0f }, { "a1_on", 0 }, { "a2_mode", 3 }, { "a2_x", 85 }, { "a2_y", 70 }, { "a2_mix", 50 },
+                                                 { "a3_on", 1 }, { "a3_mode", 2 }, { "a3_mix", 30 } } },
+        { "Glitch", "Stutter Garden", { { "outGain", 0.5f }, { "a1_mode", 6 }, { "a1_mix", 100 }, { "a1_y", 70 }, { "sync", 1 }, { "a2_mix", 25 } } },
+        { "Glitch", "Broken Tape", { { "outGain", 4.5f }, { "a3_on", 1 }, { "a3_mode", 6 }, { "a3_mix", 70 }, { "a3_x", 70 }, { "a1_mode", 5 }, { "a1_x", 25 },
+                                     { "a1_y", 50 }, { "a1_mix", 30 } } },
+        { "Glitch", "Octave Rain", { { "outGain", 1.0f }, { "a3_on", 1 }, { "a3_mode", 5 }, { "a3_x", 100 }, { "a3_y", 40 }, { "a3_mix", 40 },
+                                     { "a1_mode", 1 }, { "a1_y", 80 }, { "a1_mix", 40 } } },
+    };
+    static const std::vector<FactoryPreset> fx = {
+        { "Space", "Init", {} },
+        { "Space", "Big Plate", { { "a1_mode", 2 }, { "a1_mix", 35 }, { "a1_x", 70 }, { "a2_on", 0 } } },
+        { "Space", "Shimmer Wash", { { "a1_mode", 3 }, { "a1_mix", 40 }, { "a1_x", 75 }, { "a2_on", 0 } } },
+        { "Space", "Infinite Hold", { { "a1_on", 0 }, { "a2_on", 0 }, { "a3_on", 1 }, { "a3_mode", 1 }, { "a3_x", 95 }, { "a3_mix", 45 } } },
+        { "Space", "Choral Room", { { "a1_on", 0 }, { "a2_on", 0 }, { "a3_on", 1 }, { "a3_mode", 2 }, { "a3_mix", 40 } } },
+        { "Echo", "Tape Echo", { { "a1_on", 0 }, { "a2_on", 0 }, { "a3_on", 1 }, { "a3_mode", 0 }, { "a3_mix", 35 }, { "a3_y", 55 } } },
+        { "Echo", "Long Loop", { { "outGain", -2.5f }, { "a1_mode", 0 }, { "a1_y", 92 }, { "a1_mix", 40 }, { "a2_on", 0 } } },
+        { "Echo", "Palindrome", { { "a1_on", 0 }, { "a2_on", 0 }, { "a3_on", 1 }, { "a3_mode", 3 }, { "a3_mix", 50 } } },
+        { "Mangle", "Crushed Clock", { { "outGain", -1.0f }, { "a1_mode", 4 }, { "a1_mix", 50 }, { "a1_x", 45 }, { "a1_clock", 45 }, { "a2_on", 0 } } },
+        { "Mangle", "Stutter", { { "outGain", 1.0f }, { "a1_mode", 6 }, { "a1_mix", 100 }, { "a1_y", 65 }, { "sync", 1 }, { "a2_on", 0 } } },
+        { "Mangle", "Stretch Glitch", { { "outGain", 3.5f }, { "a1_on", 0 }, { "a2_on", 0 }, { "a3_on", 1 }, { "a3_mode", 6 }, { "a3_mix", 70 }, { "a3_x", 65 } } },
+        { "Pitch", "Fifth Cascade", { { "a1_mode", 5 }, { "a1_x", 79 }, { "a1_y", 60 }, { "a1_mix", 35 }, { "a2_on", 0 } } },
+        { "Pitch", "Octave Down", { { "a1_on", 0 }, { "a2_on", 0 }, { "a3_on", 1 }, { "a3_mode", 5 }, { "a3_x", 0 }, { "a3_mix", 50 } } },
+        { "Pitch", "Grain Choir", { { "outGain", 2.0f }, { "a1_mode", 1 }, { "a1_y", 80 }, { "a1_mix", 50 }, { "a2_mix", 35 } } },
+    };
+    return eden::isFx ? fx : instrument;
+}
+
+void EdenProcessor::resetToDefaults()
+{
+    for (auto& d : eden::paramTable())
+        if (d.id != "bypass") setParam (d.id, eden::defaultFor (d));
+}
+
+void EdenProcessor::applyFactoryPreset (int i)
+{
+    const auto& all = factoryPresets();
+    if (i < 0 || i >= (int) all.size()) return;
+    resetToDefaults();
+    for (auto& kv : all[(size_t) i].values) setParam (kv.first, kv.second);
+    presetName = all[(size_t) i].name;
+    factoryIndex = i;
+    ++stateVersion;
+}
+
+bool EdenProcessor::saveUserPreset (const juce::String& name)
+{
+    const auto clean = juce::File::createLegalFileName (name.trim()).replace ("&", "and").replace ("/", "-");
+    if (clean.isEmpty()) return false;
+    auto t = stateTree();
+    t.removeProperty ("uiScale", nullptr);
+    auto f = EdenSettings::presetsFolder().getChildFile (clean + presetExt());
+    if (auto xml = t.createXml(); xml && xml->writeTo (f))
+    {
+        presetName = clean;
+        factoryIndex = -1;
+        ++stateVersion;
+        return true;
+    }
+    return false;
+}
+
+bool EdenProcessor::loadUserPreset (const juce::File& f)
+{
+    auto xml = juce::XmlDocument::parse (f);
+    if (xml == nullptr) return false;
+    auto t = juce::ValueTree::fromXml (*xml);
+    if (! t.isValid()) return false;
+    applyStateTree (t);
+    presetName = f.getFileNameWithoutExtension();
+    factoryIndex = -1;
+    ++stateVersion;
+    return true;
+}
+
+// ================================================================ state
+juce::ValueTree EdenProcessor::stateTree() const
+{
+    juce::ValueTree root ("EDEN");
+    root.setProperty ("version", 1, nullptr);
+    juce::ValueTree paramTree ("PARAMS");
+    for (auto& d : eden::paramTable())
+        if (d.id != "bypass")
+            paramTree.setProperty (d.id, getParam (d.id), nullptr);
+    root.addChild (paramTree, -1, nullptr);
+    root.setProperty ("preset", presetName, nullptr);
+    root.setProperty ("uiScale", editorScale.load(), nullptr);
+    if (sampleFlac.getSize() > 0)
+    {
+        root.setProperty ("sampleName", sampleFileName, nullptr);
+        root.setProperty ("sample", juce::var (sampleFlac), nullptr);
+    }
+    return root;
+}
+
+void EdenProcessor::applyStateTree (const juce::ValueTree& root)
+{
+    auto paramTree = root.getChildWithName ("PARAMS");
+    for (auto& d : eden::paramTable())
+    {
+        if (d.id == "bypass") continue;
+        const float v = paramTree.isValid() && paramTree.hasProperty (d.id) ? (float) paramTree.getProperty (d.id) : eden::defaultFor (d);
+        setParam (d.id, v);
+    }
+    if (! eden::isFx)
+    {
+        auto* mb = root.getProperty ("sample").getBinaryData();
+        if (mb != nullptr && mb->getSize() > 0)
+        {
+            juce::FlacAudioFormat fmt;
+            std::unique_ptr<juce::AudioFormatReader> r (fmt.createReaderFor (new juce::MemoryInputStream (*mb, true), true));
+            if (r != nullptr && r->lengthInSamples > 16)
+            {
+                juce::AudioBuffer<float> b ((int) std::max (1u, r->numChannels), (int) r->lengthInSamples);
+                r->read (&b, 0, (int) r->lengthInSamples, 0, true, b.getNumChannels() > 1);
+                loadSampleFromBuffer (b, r->sampleRate, root.getProperty ("sampleName").toString());
+            }
+        }
+        else if (root.hasProperty ("version")) clearSample();
+    }
+}
+
+void EdenProcessor::getStateInformation (juce::MemoryBlock& destData)
+{
+    const juce::ScopedLock l (stateLock);
+    if (auto xml = stateTree().createXml()) copyXmlToBinary (*xml, destData);
+}
+
+void EdenProcessor::setStateInformation (const void* data, int sizeInBytes)
+{
+    auto xml = getXmlFromBinary (data, sizeInBytes);
+    if (xml == nullptr) return;
+    auto t = juce::ValueTree::fromXml (*xml);
+    if (! t.hasType ("EDEN")) return;
+    {
+        const juce::ScopedLock l (stateLock);
+        editorScale = juce::jlimit (0.6f, 1.5f, (float) t.getProperty ("uiScale", editorScale.load()));
+        presetName = t.getProperty ("preset", "Init").toString();
+        factoryIndex = -1;
+    }
+    applyStateTree (t);
+    ++stateVersion;
+}
+
+// ================================================================ editor + factory
+juce::AudioProcessorEditor* EdenProcessor::createEditor() { return new EdenEditor (*this); }
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new EdenProcessor(); }
