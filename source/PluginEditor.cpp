@@ -442,6 +442,7 @@ void SamplePanel::filesDropped (const StringArray& files, int, int)
 
 void SamplePanel::loadFile (const File& f)
 {
+    proc.noteUserActivity(); // a dropped or chosen file is your edit: it becomes an undo step
     const auto err = proc.loadSample (f);
     if (onMessage) onMessage (err.isEmpty() ? "Loaded " + f.getFileName() : err);
     refresh();
@@ -458,6 +459,32 @@ void SamplePanel::openLoadDialog()
                               const auto f = fc.getResult();
                               if (f.existsAsFile()) safe->loadFile (f);
                           });
+}
+
+void UndoArrowButton::paintButton (Graphics& g, bool over, bool down)
+{
+    auto r = getLocalBounds().toFloat().reduced (1.0f);
+    g.setColour (pal::panelHi.brighter (down ? 0.2f : over ? 0.1f : 0.0f));
+    g.fillRoundedRectangle (r, 6.0f);
+    g.setColour (pal::border); g.drawRoundedRectangle (r.reduced (0.5f), 6.0f, 1.0f);
+    const auto col = isEnabled() ? (over ? pal::accent : pal::text) : pal::text.withAlpha (0.25f);
+    // a U-turn arrow: head on the left (undo), mirrored for redo
+    const float cx = r.getCentreX(), cy = r.getCentreY(), u = r.getHeight() * 0.07f;
+    Path p;
+    p.startNewSubPath (cx - 3.2f * u, cy - 1.6f * u);
+    p.lineTo (cx + 1.2f * u, cy - 1.6f * u);
+    p.addCentredArc (cx + 1.2f * u, cy + 0.4f * u, 2.0f * u, 2.0f * u, 0.0f, 0.0f, MathConstants<float>::pi, false);
+    p.lineTo (cx - 1.0f * u, cy + 2.4f * u);
+    Path head;
+    head.addTriangle (cx - 4.6f * u, cy - 1.6f * u, cx - 2.6f * u, cy - 3.3f * u, cx - 2.6f * u, cy + 0.1f * u);
+    if (isRedo)
+    {
+        const auto flip = AffineTransform::scale (-1.0f, 1.0f, cx, cy);
+        p.applyTransform (flip); head.applyTransform (flip);
+    }
+    g.setColour (col);
+    g.strokePath (p, PathStrokeType (2.0f, PathStrokeType::curved, PathStrokeType::rounded));
+    g.fillPath (head);
 }
 
 // ============================================================ editor
@@ -487,6 +514,11 @@ EdenEditor::EdenEditor (EdenProcessor& p)
     next.onClick = [this] { stepPreset (1); };
     save.setTooltip (edenhelp::helpFor ("ui.save"));
     save.onClick = [this] { askPresetName(); };
+    undoBtn.setTooltip (edenhelp::helpFor ("ui.undo"));
+    redoBtn.setTooltip (edenhelp::helpFor ("ui.redo"));
+    undoBtn.onClick = [this] { doUndo (false); };
+    redoBtn.onClick = [this] { doUndo (true); };
+    activitySpy.onDown = [this] { proc.noteUserActivity(); };
     help.setTooltip (edenhelp::helpFor ("ui.help"));
     help.setClickingTogglesState (true);
     help.onClick = [this] { setHelp (help.getToggleState()); };
@@ -495,7 +527,7 @@ EdenEditor::EdenEditor (EdenProcessor& p)
     message.setColour (Label::textColourId, pal::copperHi);
     message.setJustificationType (Justification::centredRight);
 
-    for (Component* c : std::initializer_list<Component*> { &logo, &presetBtn, &prev, &next, &save, &help, &routing, &sync, &freeze,
+    for (Component* c : std::initializer_list<Component*> { &logo, &presetBtn, &prev, &next, &save, &undoBtn, &redoBtn, &help, &routing, &sync, &freeze,
                                                              &freezeLen, &out, &micGain, &micDrive, &bodyTone, &bodyRes, &contactEq, &micLed, &message })
         content.addAndMakeVisible (c);
 
@@ -524,6 +556,8 @@ EdenEditor::EdenEditor (EdenProcessor& p)
     }
     for (int a = 0; a < 3; ++a) content.addAndMakeVisible (alters.add (new AlterPanel (p, a)));
 
+    content.addMouseListener (&activitySpy, true);
+    setWantsKeyboardFocus (true);
     layout();
     help.setToggleState (EdenSettings::helpTips(), dontSendNotification);
     setHelp (help.getToggleState());
@@ -540,6 +574,7 @@ EdenEditor::EdenEditor (EdenProcessor& p)
 EdenEditor::~EdenEditor()
 {
     stopTimer();
+    content.removeMouseListener (&activitySpy);
     tips.reset();
     content.setLookAndFeel (nullptr);
 }
@@ -550,13 +585,13 @@ void EdenEditor::layout()
     auto bar = Rectangle<int> (12, 6, W - 24, 60);
     auto btn = [&] (Component& c, int w, int gap = 6) { c.setBounds (bar.removeFromLeft (w).withSizeKeepingCentre (w, 38)); bar.removeFromLeft (gap); };
     btn (logo, eden::isFx ? 96 : 84, 14);
-    btn (prev, 34, 4); btn (presetBtn, 280, 4); btn (next, 34, 8); btn (save, 64, 22);
+    btn (prev, 34, 4); btn (presetBtn, 250, 4); btn (next, 34, 8); btn (save, 60, 10);
+    btn (undoBtn, 36, 4); btn (redoBtn, 36, 18);
     help.setBounds (bar.removeFromRight (38).withSizeKeepingCentre (38, 38)); bar.removeFromRight (10);
     out.setBounds (bar.removeFromRight (70)); bar.removeFromRight (6);
     freezeLen.setBounds (bar.removeFromRight (66)); bar.removeFromRight (2);
     freeze.setBounds (bar.removeFromRight (80).withSizeKeepingCentre (80, 38)); bar.removeFromRight (12);
     sync.setBounds (bar.removeFromRight (66).withSizeKeepingCentre (66, 38)); bar.removeFromRight (12);
-    if (bypass) { bypass->setBounds (bar.removeFromRight (84).withSizeKeepingCentre (84, 38)); bar.removeFromRight (12); }
     const int rw = std::min (300, bar.getWidth());
     routing.setBounds (bar.removeFromRight (rw).withSizeKeepingCentre (rw, 38));
 
@@ -609,6 +644,7 @@ void EdenEditor::layout()
         for (auto* k : { &micGain, &micDrive, &bodyTone, &bodyRes }) k->setBounds (ma.removeFromLeft (kw).withSizeKeepingCentre (kw, kh));
         ma.removeFromLeft (10);
         contactEq.setBounds (ma.removeFromLeft (120).withSizeKeepingCentre (120, 38));
+        if (bypass) { ma.removeFromLeft (16); bypass->setBounds (ma.removeFromLeft (110).withSizeKeepingCentre (110, 38)); }
     }
 
     // ---- alters
@@ -682,7 +718,28 @@ void EdenEditor::timerCallback()
         if (samplePanel) samplePanel->refresh();
     }
     if (messageTicks > 0 && --messageTicks == 0) message.setText ({}, dontSendNotification);
+    undoBtn.setEnabled (proc.canUndo());
+    redoBtn.setEnabled (proc.canRedo());
     proc.collectGarbage();
+}
+
+void EdenEditor::doUndo (bool redo)
+{
+    const bool done = redo ? proc.redo() : proc.undo();
+    if (! done) flash (redo ? "Nothing to redo" : "Nothing to undo");
+    if (samplePanel) samplePanel->refresh();
+    timerCallback();
+}
+
+bool EdenEditor::keyPressed (const KeyPress& k)
+{
+    const auto mods = k.getModifiers();
+    if (! mods.isCommandDown()) return false;
+    const int c = k.getKeyCode();
+    if ((c == 'Z' || c == 'z') && mods.isShiftDown()) { doUndo (true); return true; }
+    if (c == 'Z' || c == 'z') { doUndo (false); return true; }
+    if (c == 'Y' || c == 'y') { doUndo (true); return true; }
+    return false;
 }
 
 // ------------------------------------------------------------ menus

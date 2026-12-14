@@ -241,6 +241,46 @@ static void testPitchMatch()
     CHECK (std::abs (centsBetween (tuned, 293.66f)) < 15.0f, "Tune +2 st moves it up two semitones (" + String (tuned, 1) + " Hz)");
 }
 
+static void testUndo()
+{
+    auto u = make();
+    u->checkpoint (false); // the starting state
+    const float x0 = u->getParam ("a1_x");
+    CHECK (! u->canUndo() && ! u->canRedo(), "a fresh instance has nothing to undo or redo");
+    u->setParam ("a1_x", 12.0f); u->checkpoint();                // 1: a knob
+    u->applyFactoryPreset (2); u->checkpoint();                  // 2: a preset
+    const auto presetAfter = u->presetName;
+    const float mixAfterPreset = u->getParam ("a1_mix");
+    if (! eden::isFx) { u->loadSampleFromBuffer (makeTap (48000), 48000, "Tap"); u->checkpoint(); } // 3: a sample
+    if (! eden::isFx)
+    {
+        CHECK (u->undo() && u->currentSample() == nullptr, "undo removes the loaded sample");
+        CHECK (u->redo() && u->currentSample() != nullptr && u->sampleName() == "Tap", "redo brings the sample back");
+        CHECK (u->undo(), "undo the sample again");
+    }
+    CHECK (u->presetName == presetAfter && std::abs (u->getParam ("a1_mix") - mixAfterPreset) < 1e-3f, "the preset is still there before undoing it");
+    CHECK (u->undo() && std::abs (u->getParam ("a1_x") - 12.0f) < 1e-3f && u->presetName == "Init", "undo takes back the preset load (and its name)");
+    CHECK (u->undo() && std::abs (u->getParam ("a1_x") - x0) < 1e-3f, "undo restores the knob");
+    CHECK (! u->undo(), "undo stops at the start");
+    CHECK (u->redo() && std::abs (u->getParam ("a1_x") - 12.0f) < 1e-3f, "redo reapplies the knob");
+    CHECK (u->redo() && u->presetName == presetAfter, "redo reaches the preset");
+    u->undo();
+    u->setParam ("a1_y", 3.0f); u->checkpoint();
+    CHECK (! u->canRedo(), "a new edit clears the redo steps");
+    // host automation is tracked, not a step of its own
+    const int steps = u->historySize();
+    u->setParam ("a1_filter", 77.0f); u->checkpoint (false);
+    CHECK (u->historySize() == steps, "host automation doesn't add undo steps");
+    // the cap
+    for (int i = 0; i < EdenProcessor::maxHistory + 20; ++i) { u->setParam ("a1_x", (float) (i % 100)); u->checkpoint(); }
+    CHECK (u->historySize() <= EdenProcessor::maxHistory, "history is capped at " + String (EdenProcessor::maxHistory) + " steps");
+    // a project load starts over
+    MemoryBlock mb; u->getStateInformation (mb);
+    u->setStateInformation (mb.getData(), (int) mb.getSize());
+    pump (350);
+    CHECK (! u->canUndo(), "loading a project starts a fresh undo history");
+}
+
 static void testNullAndBypass()
 {
     if (! eden::isFx) return;
@@ -500,6 +540,7 @@ static void testClickStorm (const File& outDir)
     HexPicker* hex = nullptr;
     Knob* mixKnob = nullptr;
     TextButton* presetButton = nullptr;
+    Button* undoButton = nullptr;
     std::function<void (Component&)> find = [&] (Component& c)
     {
         for (auto* ch : c.getChildren())
@@ -507,6 +548,7 @@ static void testClickStorm (const File& outDir)
             if (auto* h = dynamic_cast<HexPicker*> (ch)) if (hex == nullptr) hex = h;
             if (auto* k = dynamic_cast<Knob*> (ch)) if (k->paramId == "a1_mix") mixKnob = k;
             if (auto* b = dynamic_cast<TextButton*> (ch)) if (b->getTooltip() == edenhelp::helpFor ("ui.preset")) presetButton = b;
+            if (auto* b = dynamic_cast<UndoArrowButton*> (ch)) if (b->getTooltip() == edenhelp::helpFor ("ui.undo")) undoButton = b;
             find (*ch);
         }
     };
@@ -521,6 +563,10 @@ static void testClickStorm (const File& outDir)
     const float mixBefore = p->getParam ("a1_mix");
     if (mixKnob != nullptr) click (centreOf (mixKnob->slider), false, 40);
     CHECK (std::abs (p->getParam ("a1_mix") - mixBefore) > 0.5f, "click storm: dragging a knob changes its parameter");
+    pump (450); // the undo timer records the drag once it has settled
+    if (undoButton != nullptr) click (centreOf (*undoButton));
+    pump (50);
+    CHECK (std::abs (p->getParam ("a1_mix") - mixBefore) < 0.01f, "click storm: the undo arrow takes the knob drag back");
     const int desk0 = Desktop::getInstance().getNumComponents();
     if (presetButton != nullptr) click (centreOf (*presetButton));
     pump (100);
@@ -589,6 +635,7 @@ int main (int argc, char** argv)
     testPlays();
     testSampleExcite();
     testPitchMatch();
+    testUndo();
     testNullAndBypass();
     testStateRoundTrip();
     testEditor (outDir);

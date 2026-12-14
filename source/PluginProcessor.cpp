@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <cstring>
 
 // ================================================================ settings shared by all instances
 namespace
@@ -69,11 +70,13 @@ EdenProcessor::EdenProcessor()
     }
     formats.registerBasicFormats();
     editorScale = EdenSettings::defaultScale(); // a saved project overrides this
+    startTimer (100); // undo history
 }
 
 EdenProcessor::~EdenProcessor()
 {
     *alive = false;
+    stopTimer();
 }
 
 bool EdenProcessor::isBusesLayoutSupported (const BusesLayout& l) const
@@ -251,26 +254,22 @@ bool EdenProcessor::loadSampleFromBuffer (const juce::AudioBuffer<float>& b, dou
                                                      .withNumChannels (b.getNumChannels() > 1 ? 2 : 1).withBitsPerSample (24)))
             w->writeFromAudioSampleBuffer (b, 0, n);
     }
-    {
-        const juce::ScopedLock l (stateLock);
-        sampleFlac = std::move (flac);
-        sampleFileName = name;
-    }
-    pushSampleToAudio (s);
-    ++stateVersion;
+    setSampleShared (s, std::make_shared<const juce::MemoryBlock> (std::move (flac)), name);
     return true;
 }
 
-void EdenProcessor::clearSample()
+void EdenProcessor::setSampleShared (std::shared_ptr<const edn::SampleData> s, std::shared_ptr<const juce::MemoryBlock> flac, const juce::String& name)
 {
     {
         const juce::ScopedLock l (stateLock);
-        sampleFlac.reset();
-        sampleFileName.clear();
+        sampleFlac = s ? std::move (flac) : nullptr;
+        sampleFileName = s ? name : juce::String();
     }
-    pushSampleToAudio (nullptr);
+    pushSampleToAudio (s);
     ++stateVersion;
 }
+
+void EdenProcessor::clearSample() { setSampleShared (nullptr, nullptr, {}); }
 
 void EdenProcessor::pushSampleToAudio (std::shared_ptr<const edn::SampleData> s)
 {
@@ -386,8 +385,13 @@ bool EdenProcessor::saveUserPreset (const juce::String& name)
 {
     const auto clean = juce::File::createLegalFileName (name.trim()).replace ("&", "and").replace ("/", "-");
     if (clean.isEmpty()) return false;
-    auto t = stateTree();
+    juce::ValueTree t;
+    {
+        const juce::ScopedLock l (stateLock);
+        t = stateTree();
+    }
     t.removeProperty ("uiScale", nullptr);
+    t.removeProperty ("factoryIndex", nullptr);
     auto f = EdenSettings::presetsFolder().getChildFile (clean + presetExt());
     if (auto xml = t.createXml(); xml && xml->writeTo (f))
     {
@@ -413,7 +417,7 @@ bool EdenProcessor::loadUserPreset (const juce::File& f)
 }
 
 // ================================================================ state
-juce::ValueTree EdenProcessor::stateTree() const
+juce::ValueTree EdenProcessor::stateTree (bool withSample) const
 {
     juce::ValueTree root ("EDEN");
     root.setProperty ("version", 1, nullptr);
@@ -423,16 +427,17 @@ juce::ValueTree EdenProcessor::stateTree() const
             paramTree.setProperty (d.id, getParam (d.id), nullptr);
     root.addChild (paramTree, -1, nullptr);
     root.setProperty ("preset", presetName, nullptr);
+    root.setProperty ("factoryIndex", factoryIndex, nullptr);
     root.setProperty ("uiScale", editorScale.load(), nullptr);
-    if (sampleFlac.getSize() > 0)
+    if (withSample && sampleFlac != nullptr && sampleFlac->getSize() > 0)
     {
         root.setProperty ("sampleName", sampleFileName, nullptr);
-        root.setProperty ("sample", juce::var (sampleFlac), nullptr);
+        root.setProperty ("sample", juce::var (*sampleFlac), nullptr);
     }
     return root;
 }
 
-void EdenProcessor::applyStateTree (const juce::ValueTree& root)
+void EdenProcessor::applyStateTree (const juce::ValueTree& root, bool withSample)
 {
     auto paramTree = root.getChildWithName ("PARAMS");
     for (auto& d : eden::paramTable())
@@ -441,7 +446,7 @@ void EdenProcessor::applyStateTree (const juce::ValueTree& root)
         const float v = paramTree.isValid() && paramTree.hasProperty (d.id) ? (float) paramTree.getProperty (d.id) : eden::defaultFor (d);
         setParam (d.id, v);
     }
-    if (! eden::isFx)
+    if (! eden::isFx && withSample)
     {
         auto* mb = root.getProperty ("sample").getBinaryData();
         if (mb != nullptr && mb->getSize() > 0)
@@ -475,10 +480,107 @@ void EdenProcessor::setStateInformation (const void* data, int sizeInBytes)
         const juce::ScopedLock l (stateLock);
         editorScale = juce::jlimit (0.6f, 1.5f, (float) t.getProperty ("uiScale", editorScale.load()));
         presetName = t.getProperty ("preset", "Init").toString();
-        factoryIndex = -1;
+        factoryIndex = (int) t.getProperty ("factoryIndex", -1);
     }
     applyStateTree (t);
+    historyResetPending = true; // a project load starts a fresh undo history
     ++stateVersion;
+}
+
+// ================================================================ undo / redo
+uint64_t EdenProcessor::fullHash() const
+{
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h] (uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    for (auto* r : raw)
+    {
+        const float v = r->load();
+        uint32_t bits;
+        std::memcpy (&bits, &v, sizeof bits);
+        mix (bits);
+    }
+    mix ((uint64_t) (uintptr_t) currentSample().get());
+    mix ((uint64_t) presetName.hashCode64());
+    return h;
+}
+
+EdenProcessor::Snapshot EdenProcessor::makeSnapshot() const
+{
+    Snapshot s;
+    {
+        juce::MemoryOutputStream rawOut (s.packed, false);
+        juce::GZIPCompressorOutputStream gz (rawOut, 6);
+        stateTree (false).writeToStream (gz);
+    }
+    s.sample = currentSample();
+    s.flac = sampleFlac;
+    s.sampleName = sampleFileName;
+    return s;
+}
+
+void EdenProcessor::applySnapshot (const Snapshot& s)
+{
+    juce::MemoryInputStream in (s.packed, false);
+    juce::GZIPDecompressorInputStream gz (in);
+    auto tree = juce::ValueTree::readFromStream (gz);
+    if (! tree.isValid()) return;
+    if (! eden::isFx && s.sample != currentSample()) setSampleShared (s.sample, s.flac, s.sampleName);
+    applyStateTree (tree, false);
+    presetName = tree.getProperty ("preset", "Init").toString();
+    factoryIndex = (int) tree.getProperty ("factoryIndex", -1);
+    ++stateVersion;
+    baselineHash = pendingHash = fullHash();
+    pendingTicks = 0;
+    userTouched = false;
+}
+
+void EdenProcessor::captureIfChanged (bool userEdit)
+{
+    const auto h = fullHash();
+    if (historyPos >= 0 && h == baselineHash) return;
+    if (historyPos < 0 || ! userEdit) // the first state, or a change nobody made in the plugin (host automation): just track it
+    {
+        if (historyPos < 0) { history.clear(); history.push_back (makeSnapshot()); historyPos = 0; }
+        else history[(size_t) historyPos] = makeSnapshot();
+    }
+    else
+    {
+        history.erase (history.begin() + historyPos + 1, history.end());
+        history.push_back (makeSnapshot());
+        if ((int) history.size() > maxHistory) history.erase (history.begin());
+        historyPos = (int) history.size() - 1;
+    }
+    baselineHash = pendingHash = fullHash();
+    pendingTicks = 0;
+}
+
+bool EdenProcessor::undo()
+{
+    const juce::ScopedLock l (stateLock);
+    captureIfChanged (true); // an edit still settling becomes its own step first
+    if (! canUndo()) return false;
+    applySnapshot (history[(size_t) --historyPos]);
+    return true;
+}
+
+bool EdenProcessor::redo()
+{
+    const juce::ScopedLock l (stateLock);
+    captureIfChanged (true);
+    if (! canRedo()) return false;
+    applySnapshot (history[(size_t) ++historyPos]);
+    return true;
+}
+
+void EdenProcessor::timerCallback()
+{
+    const juce::ScopedTryLock tl (stateLock);
+    if (! tl.isLocked()) return; // the host is saving or loading right now: try again next tick
+    if (historyResetPending.exchange (false)) { history.clear(); historyPos = -1; captureIfChanged (false); return; }
+    const auto h = fullHash();
+    if (h == baselineHash || juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown()) return;
+    if (h != pendingHash) { pendingHash = h; pendingTicks = 0; }
+    else if (++pendingTicks >= 2) { captureIfChanged (userTouched.load()); userTouched = false; }
 }
 
 // ================================================================ editor + factory

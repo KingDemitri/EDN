@@ -14,7 +14,7 @@ float defaultScale();
 void setDefaultScale (float);
 }
 
-class EdenProcessor : public juce::AudioProcessor
+class EdenProcessor : public juce::AudioProcessor, private juce::Timer
 {
 public:
     EdenProcessor();
@@ -71,6 +71,16 @@ public:
     std::atomic<int> stateVersion { 0 };
     std::shared_ptr<bool> alive = std::make_shared<bool> (true);
 
+    // ---- undo / redo (message thread). Every edit you make in the plugin becomes one step; ~1000 are kept.
+    bool undo();
+    bool redo();
+    bool canUndo() const { return historyPos > 0; }
+    bool canRedo() const { return historyPos >= 0 && historyPos + 1 < (int) history.size(); }
+    void noteUserActivity() { userTouched = true; }       // the editor calls this on every mouse press
+    void checkpoint (bool userEdit = true) { captureIfChanged (userEdit); } // record a pending change now
+    int historySize() const { return (int) history.size(); }
+    static constexpr int maxHistory = 1000;
+
     // keyboard-free audition from the editor (instrument)
     void playUiNote (int note, bool on);
 
@@ -79,8 +89,27 @@ public:
 private:
     static BusesProperties makeBuses();
     void pushSampleToAudio (std::shared_ptr<const edn::SampleData>);
-    juce::ValueTree stateTree() const;
-    void applyStateTree (const juce::ValueTree&);
+    juce::ValueTree stateTree (bool withSample = true) const;
+    void applyStateTree (const juce::ValueTree&, bool withSample = true);
+    void setSampleShared (std::shared_ptr<const edn::SampleData>, std::shared_ptr<const juce::MemoryBlock> flac, const juce::String& name);
+
+    void timerCallback() override;
+    struct Snapshot
+    {
+        juce::MemoryBlock packed; // gzipped state tree without the sample (parameters, preset name)
+        std::shared_ptr<const edn::SampleData> sample;
+        std::shared_ptr<const juce::MemoryBlock> flac;
+        juce::String sampleName;
+    };
+    Snapshot makeSnapshot() const;
+    void applySnapshot (const Snapshot&);
+    void captureIfChanged (bool userEdit);
+    uint64_t fullHash() const;
+    std::vector<Snapshot> history;
+    int historyPos = -1;
+    uint64_t baselineHash = 0, pendingHash = 0;
+    int pendingTicks = 0;
+    std::atomic<bool> userTouched { false }, historyResetPending { true };
 
     edn::Engine engine;
     std::vector<const ParamDef*> defs;
@@ -94,7 +123,7 @@ private:
     std::atomic<bool> sampleDirty { false };
     std::vector<std::shared_ptr<const edn::SampleData>> retired;
     juce::String sampleFileName;
-    juce::MemoryBlock sampleFlac; // kept to save the sample inside the project
+    std::shared_ptr<const juce::MemoryBlock> sampleFlac; // kept to save the sample inside the project
 
     juce::CriticalSection stateLock; // hosts call get/setStateInformation from any thread
     juce::AudioFormatManager formats;

@@ -52,6 +52,8 @@ inline const std::map<juce::String, juce::String>& table()
         { "ui.prev", "Previous preset." },
         { "ui.next", "Next preset." },
         { "ui.help", "Turns these hover tips on or off." },
+        { "ui.undo", "Undo (Ctrl+Z): steps back through your last changes: knobs, presets, loaded samples." },
+        { "ui.redo", "Redo (Ctrl+Shift+Z or Ctrl+Y): steps forward again after an undo." },
         { "ui.load", "Load a sound file (WAV, AIFF, FLAC, MP3, OGG) into Panel IV. You can also drag a file onto the panel." },
         { "ui.wave", "The loaded sample, with the pitch Eden found in it (bottom left). Drag a sound file here to replace it." },
         { "ui.clear", "Removes the sample from Panel IV." },

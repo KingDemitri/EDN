@@ -133,6 +133,16 @@ private:
     juce::Rectangle<int> waveArea;
 };
 
+// small icon button: curved undo / redo arrow (same drawing as Tailform's)
+class UndoArrowButton : public juce::Button
+{
+public:
+    explicit UndoArrowButton (bool redoArrow) : juce::Button (redoArrow ? "Redo" : "Undo"), isRedo (redoArrow) {}
+    void paintButton (juce::Graphics&, bool over, bool down) override;
+private:
+    bool isRedo;
+};
+
 // ============================================================ editor
 class EdenEditor : public juce::AudioProcessorEditor, private juce::Timer
 {
@@ -144,6 +154,7 @@ public:
     ~EdenEditor() override;
     void paint (juce::Graphics&) override;
     void resized() override;
+    bool keyPressed (const juce::KeyPress&) override;
     juce::Component& getContent() { return content; }
 
 private:
@@ -162,6 +173,7 @@ private:
     void askPresetName();
     void savePresetNamed (const juce::String&);
     void flash (const juce::String&);
+    void doUndo (bool redo);
 
     EdenProcessor& proc;
     EdenLook look;
@@ -181,6 +193,12 @@ private:
     std::unique_ptr<ParamToggle> bypass;
     juce::OwnedArray<AlterPanel> alters;
     juce::Label message;
+    UndoArrowButton undoBtn { false }, redoBtn { true };
+    struct ActivitySpy : juce::MouseListener
+    {
+        std::function<void()> onDown;
+        void mouseDown (const juce::MouseEvent&) override { if (onDown) onDown(); }
+    } activitySpy;
     std::unique_ptr<juce::TooltipWindow> tips;
     bool sizeReady = false;
     int seenVersion = -1;
