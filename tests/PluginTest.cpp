@@ -467,6 +467,37 @@ static void testEditor (const File& outDir)
     CHECK (std::abs (ed2->getWidth() - EdenEditor::W * 0.7) < 2, "editor reopens at the saved smaller size");
 }
 
+// drag-and-drop a real file onto the Sample panel, the way the user does (Eden only)
+static void testSampleDrop()
+{
+    if (eden::isFx) return;
+    auto dir = File::getSpecialLocation (File::tempDirectory).getChildFile ("edn_drop_test");
+    dir.deleteRecursively(); dir.createDirectory();
+    auto wavFile = [&] (const String& name) {
+        auto f = dir.getChildFile (name);
+        std::unique_ptr<OutputStream> os (f.createOutputStream().release());
+        if (auto w = WavAudioFormat().createWriterFor (os, AudioFormatWriterOptions{}.withSampleRate (48000).withNumChannels (2).withBitsPerSample (24)))
+            { auto b = makeTap (48000); w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples()); }
+        return f;
+    };
+    const auto lower = wavFile ("Dropped Tap.wav"), upper = wavFile ("UPPER TAP.WAV");
+    const auto txt = dir.getChildFile ("notes.txt"); txt.replaceWithText ("not audio");
+    auto p = make();
+    std::unique_ptr<EdenEditor> ed (dynamic_cast<EdenEditor*> (p->createEditor()));
+    SamplePanel* panel = nullptr;
+    std::function<void (Component&)> find = [&] (Component& c) { for (auto* ch : c.getChildren()) { if (auto* sp = dynamic_cast<SamplePanel*> (ch)) panel = sp; find (*ch); } };
+    find (*ed);
+    CHECK (panel != nullptr, "the Sample panel is in the editor");
+    if (panel == nullptr) return;
+    CHECK (panel->isInterestedInFileDrag ({ lower.getFullPathName() }), "Sample panel accepts a dragged .wav");
+    CHECK (panel->isInterestedInFileDrag ({ upper.getFullPathName() }), "Sample panel accepts a dragged .WAV (upper case)");
+    CHECK (! panel->isInterestedInFileDrag ({ txt.getFullPathName() }), "Sample panel ignores a dragged .txt");
+    panel->filesDropped ({ txt.getFullPathName(), lower.getFullPathName() }, 5, 5);
+    CHECK (p->sampleName().isNotEmpty(), "dropping a .wav on the Sample panel loads it (" + p->sampleName() + ")");
+    ed.reset(); p.reset();
+    dir.deleteRecursively();
+}
+
 static void testFuzzWithEditor()
 {
     auto p = make();
@@ -639,6 +670,7 @@ int main (int argc, char** argv)
     testNullAndBypass();
     testStateRoundTrip();
     testEditor (outDir);
+    testSampleDrop();
     if (! quick)
     {
         testPresets();

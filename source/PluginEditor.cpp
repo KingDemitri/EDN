@@ -3,6 +3,9 @@
 using namespace juce;
 
 static const char* kAudioWildcard = "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg";
+// File::hasFileExtension takes extensions (".wav"), not wildcard patterns: with "*.wav" it
+// treats the "*" literally and rejects every file, which broke drag-and-drop on the Sample panel
+static const char* kAudioExtensions = ".wav;.aif;.aiff;.flac;.mp3;.ogg";
 
 // ============================================================ look & feel
 EdenLook::EdenLook()
@@ -429,14 +432,14 @@ void SamplePanel::resized()
 
 bool SamplePanel::isInterestedInFileDrag (const StringArray& files)
 {
-    for (auto& f : files) if (File (f).hasFileExtension (kAudioWildcard)) return true;
+    for (auto& f : files) if (File (f).hasFileExtension (kAudioExtensions)) return true;
     return false;
 }
 
 void SamplePanel::filesDropped (const StringArray& files, int, int)
 {
     dragOver = false;
-    for (auto& f : files) if (File (f).hasFileExtension (kAudioWildcard)) { loadFile (File (f)); break; }
+    for (auto& f : files) if (File (f).hasFileExtension (kAudioExtensions)) { loadFile (File (f)); break; }
     repaint();
 }
 
