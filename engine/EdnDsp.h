@@ -111,6 +111,18 @@ struct Delay
     }
 };
 
+// Catmull-Rom read (d >= 1): smoother than linear for modulated string delays.
+inline float readCubic (const Delay& dl, float d)
+{
+    if (! (d >= 1.0f)) d = 1.0f;
+    const float md = dl.maxDelay() - 2.0f;
+    if (d > md) d = md;
+    const int i = (int) d;
+    const float f = d - (float) i;
+    const float y0 = dl.tap (i - 1), y1 = dl.tap (i), y2 = dl.tap (i + 1), y3 = dl.tap (i + 2);
+    return y1 + f * (0.5f * (y2 - y0) + f * ((y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3) + f * (0.5f * (y3 - y0) + 1.5f * (y1 - y2))));
+}
+
 // Schroeder allpass on a Delay, optional fractional length modulation.
 struct Allpass
 {
@@ -153,6 +165,7 @@ struct FirstOrderAllpass
 {
     float a = 0, x1 = 0, y1 = 0;
     float tick (float x) { const float y = a * x + x1 - a * y1; x1 = x; y1 = y; return y; }
+    float peek (float x) const { return a * x + x1 - a * y1; } // the output tick() would give, without advancing
     void reset() { x1 = y1 = 0.0f; }
 };
 

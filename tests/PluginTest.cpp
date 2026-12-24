@@ -1,3 +1,4 @@
+#include <numeric>
 // Headless tests: drive the real processor and editor the way a host does.
 // Built twice: EdenTest (instrument) and EdnFxTest (EDN_FX=1).
 #include "PluginProcessor.h"
@@ -377,6 +378,80 @@ static void testStateRoundTrip()
     CHECK (std::abs (a->editorScale.load() - 0.8f) < 1e-3f, "loading a preset keeps the window size");
 }
 
+static void testEngines()
+{
+    if (! eden::isFx)
+    {
+        auto a = make();
+        CHECK ((int) a->getParam ("engine") == 1, "a fresh Eden starts on the Garden engine");
+        // a project saved before the Garden engine has no "engine" value: it must open in Classic and sound the same
+        a->setParam ("engine", 0.0f);
+        a->setParam ("strings", 70.0f);
+        MemoryBlock mb; a->getStateInformation (mb);
+        auto xml = AudioProcessor::getXmlFromBinary (mb.getData(), (int) mb.getSize());
+        auto t = ValueTree::fromXml (*xml);
+        auto pt = t.getChildWithName ("PARAMS");
+        for (auto* id : { "engine", "mallet", "pressure", "wind", "gust", "hitPos", "micPos", "stiffness", "glide", "boing", "wobble", "shape",
+                          "tone", "box", "coupling", "sympathy", "symKey", "symChord", "rattle", "smpMode" })
+            pt.removeProperty (id, nullptr);
+        MemoryBlock old; AudioProcessor::copyXmlToBinary (*t.createXml(), old);
+        auto b = make(), c = make();
+        b->setStateInformation (old.getData(), (int) old.getSize());
+        c->setStateInformation (old.getData(), (int) old.getSize());
+        CHECK ((int) b->getParam ("engine") == 0, "a project saved before the Garden engine opens in Classic");
+        std::vector<float> ca, cb, cc;
+        run (*a, 2.0, 48000, 512, &ca); run (*b, 2.0, 48000, 512, &cb); run (*c, 2.0, 48000, 512, &cc);
+        CHECK (diffDb (cb, cc) < -100.0, "old projects reload identically in Classic");
+        const auto la = Decibels::gainToDecibels (std::sqrt (std::inner_product (ca.begin(), ca.end(), ca.begin(), 0.0) / (double) ca.size()));
+        const auto lb = Decibels::gainToDecibels (std::sqrt (std::inner_product (cb.begin(), cb.end(), cb.begin(), 0.0) / (double) cb.size()));
+        CHECK (std::abs (la - lb) < 0.2, "an old project plays at the level it was saved at (" + String (lb - la, 2) + " dB)");
+        // Garden vs Classic both make sound, and switching mid-note doesn't blow up
+        auto g = make();
+        const auto sg = run (*g, 1.5);
+        g->setParam ("engine", 0.0f);
+        const auto sc = run (*g, 1.5);
+        g->setParam ("engine", 1.0f);
+        const auto sg2 = run (*g, 1.5);
+        CHECK (sg.finite && sc.finite && sg2.finite && sg.peak > 0.01 && sc.peak > 0.01 && sg2.peak > 0.01, "both engines play, and switching between them is clean");
+        // every exciter and plate shape in the Garden engine
+        bool ok = true;
+        for (int ex = 0; ex < 4; ++ex)
+            for (int sh = 0; sh < 5; ++sh)
+            {
+                auto q = make();
+                q->setParam ("excite", (float) ex); q->setParam ("shape", (float) sh);
+                const auto st = run (*q, 1.5);
+                if (! st.finite || st.peak < 1e-3 || st.peak > 1.4) { ok = false; std::cout << "  excite " << ex << " shape " << sh << " peak " << st.peak << std::endl; }
+            }
+        CHECK (ok, "every Garden exciter and plate shape plays at a sane level");
+        // Panel IV sample as an object
+        auto s = make();
+        s->loadSampleFromBuffer (makeTap (48000), 48000, "Tap");
+        s->setParam ("smpMode", 1.0f);
+        const auto so = run (*s, 1.5);
+        CHECK (so.finite && so.peak > 1e-3, "a sample turned into an object plays (peak " + String (so.peak, 3) + ")");
+    }
+    else
+    {
+        auto a = make(), b = make();
+        b->setParam ("resOn", 1.0f);
+        std::vector<float> ca, cb;
+        const auto sa = run (*a, 2.0, 48000, 512, &ca), sb = run (*b, 2.0, 48000, 512, &cb);
+        CHECK (sb.finite && diffDb (ca, cb) > -30.0, "the resonator changes the sound when on (diff " + String (diffDb (ca, cb), 1) + " dB)");
+        CHECK (std::abs (Decibels::gainToDecibels (sb.rms) - Decibels::gainToDecibels (sa.rms)) < 6.0,
+               "the resonator keeps the level within 6 dB (" + String (Decibels::gainToDecibels (sb.rms) - Decibels::gainToDecibels (sa.rms), 1) + " dB)");
+        bool ok = true;
+        for (int o = 0; o < 5; ++o)
+        {
+            auto q = make();
+            q->setParam ("resOn", 1.0f); q->setParam ("resObject", (float) o); q->setParam ("resMix", 100.0f); q->setParam ("resDecay", 20.0f);
+            const auto st = run (*q, 2.0);
+            if (! st.finite || st.peak > 1.4) { ok = false; std::cout << "  resonator object " << o << " peak " << st.peak << std::endl; }
+        }
+        CHECK (ok, "every resonator object stays finite and under +3 dBFS at full mix and decay");
+    }
+}
+
 static void testInstantDestroy()
 {
     auto src = make();
@@ -608,9 +683,29 @@ static void testClickStorm (const File& outDir)
     Random r (1234);
     int clicks = 0, popupClicks = 0;
     const auto loadBtnArea = eden::isFx ? Rectangle<float>() : Rectangle<float> (500.0f, 220.0f, 760.0f, 60.0f);
-    for (int k = 0; k < 500; ++k)
+    auto isTab = [&] (Point<float> pos) {
+        auto* c = ed->getComponentAt (pos.toInt());
+        auto* tb = dynamic_cast<TextButton*> (c);
+        return tb != nullptr && (tb->getButtonText() == "PANELS" || tb->getButtonText() == "PHYSICS" || tb->getButtonText() == "BOX");
+    };
+    auto findTab = [&] (const String& name) -> TextButton* {
+        std::function<TextButton* (Component&)> f = [&] (Component& c) -> TextButton* {
+            if (auto* tb = dynamic_cast<TextButton*> (&c); tb != nullptr && tb->getButtonText() == name) return tb;
+            for (auto* ch : c.getChildren()) if (auto* x = f (*ch)) return x;
+            return nullptr;
+        };
+        return f (*ed);
+    };
+    for (int k = 0; k < 600; ++k)
     {
+        if (! eden::isFx && k % 200 == 0)
+            if (auto* tab = findTab (k == 0 ? "PANELS" : (k == 200 ? "PHYSICS" : "BOX")))
+            {
+                click (centreOf (*tab));
+                CHECK (tab->getToggleState(), "click storm: the " + tab->getButtonText() + " page tab opens its page");
+            }
         const Point<float> pos ((float) r.nextInt (ed->getWidth()), (float) r.nextInt (ed->getHeight()));
+        if (isTab (pos)) continue; // page tabs are clicked at the start of each sweep
         // skip the controls that open OS dialogs (file chooser, folder) and the logo menu's folder item
         if (loadBtnArea.contains (pos) || (pos.y < 70 && pos.x < 110)) continue;
         const int kind = r.nextInt (10);
@@ -669,6 +764,7 @@ int main (int argc, char** argv)
     testUndo();
     testNullAndBypass();
     testStateRoundTrip();
+    testEngines();
     testEditor (outDir);
     testSampleDrop();
     if (! quick)

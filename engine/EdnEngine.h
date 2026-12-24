@@ -2,15 +2,20 @@
 // The same engine runs Eden (instrument) and EDN FX (effect: audio input instead of panels).
 #pragma once
 #include "EdnAlter.h"
-#include "EdnPanels.h"
+#include "EdnGarden.h"
 
 namespace edn
 {
 enum Routing { kParallel = 0, kTwoPlusOne, kSeries, kNumRoutings };
 
+enum EngineMode { kClassic = 0, kGardenEngine = 1 };
+
 struct Params
 {
+    int engineMode = kGardenEngine; // old projects load as Classic (see the processor)
     PanelParams panels;
+    GardenParams garden;
+    ResonatorParams res;      // EDN FX: input rings garden objects
     // contact-mic / body stage
     float micGain = 1.0f;    // 0 (mute) .. 4
     float micDrive = 0.0f;   // 0 clean .. 1 crunchy
@@ -33,6 +38,8 @@ public:
         sr = (float) sampleRate;
         maxBlock = std::max (16, maxBlockSize);
         panels.prepare (sampleRate);
+        garden.prepare (sampleRate);
+        resonator.prepare (sampleRate);
         alters[0].prepare (sampleRate, kAlter1);
         alters[1].prepare (sampleRate, kAlter1);
         alters[2].prepare (sampleRate, kAlter2);
@@ -47,6 +54,8 @@ public:
     void reset()
     {
         panels.kill();
+        garden.kill();
+        resonator.reset();
         for (auto& a : alters) a.reset();
         hpL.reset(); hpR.reset(); presL.reset(); presR.reset(); toneL.reset(); toneR.reset();
         for (auto& b : bodyL) b.reset();
@@ -56,16 +65,28 @@ public:
     }
 
     Panels& getPanels() { return panels; }
-    void noteOn (int note, float vel, const Params& p) { panels.noteOn (note, vel, p.panels); }
-    void noteOff (int note) { panels.noteOff (note); }
-    void allNotesOff() { panels.allNotesOff(); }
+    Garden& getGarden() { return garden; }
+    void setSample (std::shared_ptr<const SampleData> s) { garden.setSample (s); panels.setSample (std::move (s)); }
+    void noteOn (int note, float vel, const Params& p)
+    {
+        switchEngine (p);
+        if (p.engineMode == kClassic) panels.noteOn (note, vel, p.panels);
+        else garden.noteOn (note, vel, p.panels, p.garden);
+    }
+    void noteOff (int note, const Params& p)
+    {
+        if (p.engineMode == kClassic) panels.noteOff (note);
+        else garden.noteOff (note, p.panels, p.garden);
+    }
+    void allNotesOff (const Params& p) { panels.allNotesOff(); garden.allNotesOff (p.panels, p.garden); }
 
     float micPeak = 0.0f;
     float alterPeak (int i) const { return alters[std::clamp (i, 0, 2)].inputPeak; }
 
     float tailSeconds (const Params& p) const
     {
-        float t = p.panels.release + p.panels.decay;
+        float t = p.panels.release + p.panels.decay * (p.engineMode == kClassic ? 1.0f : 1.3f)
+                  + resonator.tailSeconds (p.res);
         float chain = 0.0f;
         for (int i = 0; i < 3; ++i)
             if (p.alter[i].on)
@@ -98,9 +119,12 @@ private:
             L[i] = inL ? inL[i] : 0.0f;
             R[i] = inR ? inR[i] : (inL ? inL[i] : 0.0f);
         }
-        panels.render (L, R, n, p.panels);
+        switchEngine (p);
+        if (p.engineMode == kClassic) panels.render (L, R, n, p.panels);
+        else garden.render (L, R, n, p.panels, p.garden);
 
         micStage (L, R, n, p);
+        resonator.process (L, R, n, p.res);
         freezeStage (L, R, n, p);
 
         // routing
@@ -256,9 +280,20 @@ private:
         }
     }
 
+    void switchEngine (const Params& p)
+    {
+        if (p.engineMode == lastEngine) return;
+        lastEngine = p.engineMode;
+        panels.kill();
+        garden.kill();
+    }
+
     float sr = 48000.0f;
     int maxBlock = 512;
+    int lastEngine = -1;
     Panels panels;
+    Garden garden;
+    Resonator resonator;
     Alter alters[3];
     std::vector<float> aL, aR, bL, bR, cL, cR, wL, wR, w2L, w2R;
     Svf hpL, hpR, presL, presR, toneL, toneR, bodyL[3], bodyR[3];

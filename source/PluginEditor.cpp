@@ -135,6 +135,18 @@ ParamToggle::ParamToggle (AudioProcessorValueTreeState& s, const String& id, con
     att = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (s, id, *this);
 }
 
+ChoiceBox::ChoiceBox (AudioProcessorValueTreeState& s, const String& id)
+{
+    if (auto* p = dynamic_cast<AudioParameterChoice*> (s.getParameter (id)))
+        addItemList (p->choices, 1);
+    setTooltip (edenhelp::helpFor (id));
+    setColour (ComboBox::backgroundColourId, pal::panelHi);
+    setColour (ComboBox::outlineColourId, pal::border);
+    setColour (ComboBox::textColourId, pal::text);
+    setColour (ComboBox::arrowColourId, pal::accent);
+    att = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment> (s, id, *this);
+}
+
 Segmented::Segmented (AudioProcessorValueTreeState& s, const String& id)
 {
     auto* p = dynamic_cast<AudioParameterChoice*> (s.getParameter (id));
@@ -548,6 +560,35 @@ EdenEditor::EdenEditor (EdenProcessor& p)
         samplePanel = std::make_unique<SamplePanel> (p);
         samplePanel->onMessage = [this] (const String& s) { flash (s); };
         material->slider.getProperties().set ("copper", true);
+
+        // ---- Garden engine: engine switch, page tabs, Physics and Box pages
+        engineSel = std::make_unique<Segmented> (p.apvts, "engine");
+        content.addAndMakeVisible (*engineSel);
+        const char* tabs[] = { "PANELS", "PHYSICS", "BOX" };
+        for (int i = 0; i < 3; ++i)
+        {
+            auto* b = pageTabs.add (new TextButton (tabs[i]));
+            b->setTooltip (edenhelp::helpFor ("ui.page"));
+            b->onClick = [this, i] { showPage (i); };
+            content.addAndMakeVisible (b);
+        }
+        malletBox = std::make_unique<ChoiceBox> (p.apvts, "mallet");
+        shapeBox = std::make_unique<ChoiceBox> (p.apvts, "shape");
+        symKeyBox = std::make_unique<ChoiceBox> (p.apvts, "symKey");
+        symChordBox = std::make_unique<ChoiceBox> (p.apvts, "symChord");
+        smpMode = std::make_unique<Segmented> (p.apvts, "smpMode");
+        struct KD { const char* id; const char* label; };
+        for (auto kd : { KD { "pressure", "Pressure" }, { "wind", "Wind" }, { "gust", "Gusts" }, { "hitPos", "Hit" }, { "micPos", "Mic" },
+                         KD { "stiffness", "Stiffness" }, { "glide", "Glide" }, { "boing", "Boing" }, { "wobble", "Wobble" }, { "tone", "Tone" } })
+            physKnobs.add (new Knob (p.apvts, kd.id, kd.label));
+        for (auto kd : { KD { "box", "Box" }, { "coupling", "Coupling" }, { "rattle", "Rattle" }, { "sympathy", "Sympathy" } })
+            boxKnobs.add (new Knob (p.apvts, kd.id, kd.label));
+        for (auto* k : physKnobs) { content.addChildComponent (k); pageComps[1].push_back (k); }
+        for (auto* k : boxKnobs) { content.addChildComponent (k); pageComps[2].push_back (k); }
+        for (Component* c : std::initializer_list<Component*> { malletBox.get(), shapeBox.get() }) { content.addChildComponent (c); pageComps[1].push_back (c); }
+        for (Component* c : std::initializer_list<Component*> { symKeyBox.get(), symChordBox.get(), smpMode.get() }) { content.addChildComponent (c); pageComps[2].push_back (c); }
+        for (Component* c : std::initializer_list<Component*> { strings.get(), springs.get(), plates.get(), material.get(), samplePanel.get() })
+            pageComps[0].push_back (c);
         for (Component* c : std::initializer_list<Component*> { strings.get(), springs.get(), plates.get(), material.get(), hardness.get(),
                                                                  attack.get(), decay.get(), release.get(), excite.get(), samplePanel.get() })
             content.addAndMakeVisible (c);
@@ -556,12 +597,24 @@ EdenEditor::EdenEditor (EdenProcessor& p)
     {
         bypass = std::make_unique<ParamToggle> (p.apvts, "bypass", "Bypass");
         content.addAndMakeVisible (*bypass);
+        resOn = std::make_unique<ParamToggle> (p.apvts, "resOn", "Resonator");
+        resObject = std::make_unique<ChoiceBox> (p.apvts, "resObject");
+        resKey = std::make_unique<ChoiceBox> (p.apvts, "resKey");
+        resOct = std::make_unique<ChoiceBox> (p.apvts, "resOct");
+        resChord = std::make_unique<ChoiceBox> (p.apvts, "resChord");
+        resDecay = std::make_unique<Knob> (p.apvts, "resDecay", "Decay");
+        resMaterial = std::make_unique<Knob> (p.apvts, "resMaterial", "Material");
+        resMix = std::make_unique<Knob> (p.apvts, "resMix", "Mix");
+        for (Component* c : std::initializer_list<Component*> { resOn.get(), resObject.get(), resKey.get(), resOct.get(), resChord.get(),
+                                                                 resDecay.get(), resMaterial.get(), resMix.get() })
+            content.addAndMakeVisible (c);
     }
     for (int a = 0; a < 3; ++a) content.addAndMakeVisible (alters.add (new AlterPanel (p, a)));
 
     content.addMouseListener (&activitySpy, true);
     setWantsKeyboardFocus (true);
     layout();
+    if (! eden::isFx) { showPage (0); shownGarden = ! (proc.getParam ("engine") > 0.5f); }
     help.setToggleState (EdenSettings::helpTips(), dontSendNotification);
     setHelp (help.getToggleState());
 
@@ -617,6 +670,45 @@ void EdenEditor::layout()
         }
         samplePanel->setBounds (panelCards[3].reduced (12, 8).withTrimmedTop (18));
 
+        // header: engine switch + page tabs
+        engineSel->setBounds (gardenArea.getX() + 150, gardenArea.getY() + 4, 200, 24);
+        for (int i = 0; i < 3; ++i) pageTabs[i]->setBounds (gardenArea.getRight() - 10 - (3 - i) * 104, gardenArea.getY() + 4, 100, 24);
+
+        // Physics page: exciter | position | strings | bars | plates
+        {
+            auto r = gardenArea.reduced (10, 0).withTrimmedTop (34).withTrimmedBottom (8);
+            pageSections[1].clear();
+            const int kw2 = 88, cw = 108, gap = 14;
+            auto section = [&] (int w, const char* title) { auto a = r.removeFromLeft (w); r.removeFromLeft (gap); pageSections[1].push_back ({ a, title }); return a.reduced (6, 4).withTrimmedTop (16); };
+            auto ex = section (cw + 3 * kw2 + 12, "EXCITER");
+            malletBox->setBounds (ex.removeFromLeft (cw).withSizeKeepingCentre (cw - 6, 30));
+            for (int k = 0; k < 3; ++k) physKnobs[k]->setBounds (ex.removeFromLeft (kw2));
+            auto po = section (2 * kw2 + 12, "POSITION");
+            for (int k = 3; k < 5; ++k) physKnobs[k]->setBounds (po.removeFromLeft (kw2));
+            auto st = section (2 * kw2 + 12, "STRINGS");
+            for (int k = 5; k < 7; ++k) physKnobs[k]->setBounds (st.removeFromLeft (kw2));
+            auto ba = section (2 * kw2 + 12, "BARS ON SPRINGS");
+            for (int k = 7; k < 9; ++k) physKnobs[k]->setBounds (ba.removeFromLeft (kw2));
+            auto pl = section (r.getWidth(), "PLATES");
+            shapeBox->setBounds (pl.removeFromLeft (cw).withSizeKeepingCentre (cw - 6, 30));
+            physKnobs[9]->setBounds (pl.removeFromLeft (kw2));
+        }
+        // Box page: box | sympathetic strings | panel IV
+        {
+            auto r = gardenArea.reduced (10, 0).withTrimmedTop (34).withTrimmedBottom (8);
+            pageSections[2].clear();
+            const int kw2 = 88, cw = 120, gap = 14;
+            auto section = [&] (int w, const char* title) { auto a = r.removeFromLeft (w); r.removeFromLeft (gap); pageSections[2].push_back ({ a, title }); return a.reduced (6, 4).withTrimmedTop (16); };
+            auto bx = section (3 * kw2 + 12, "BOX");
+            for (int k = 0; k < 3; ++k) boxKnobs[k]->setBounds (bx.removeFromLeft (kw2));
+            auto sy = section (kw2 + 2 * cw + 18, "SYMPATHETIC STRINGS");
+            boxKnobs[3]->setBounds (sy.removeFromLeft (kw2));
+            symKeyBox->setBounds (sy.removeFromLeft (cw).withSizeKeepingCentre (cw - 8, 30));
+            symChordBox->setBounds (sy.removeFromLeft (cw).withSizeKeepingCentre (cw - 8, 30));
+            auto sm = section (380, "PANEL IV SAMPLE");
+            smpMode->setBounds (sm.withSizeKeepingCentre (sm.getWidth() - 10, 36));
+        }
+
         // ---- play + contact mic
         playArea = { 12, 274, 600, 150 };
         auto pa = playArea.reduced (12, 0).withTrimmedTop (30).withTrimmedBottom (8);
@@ -646,8 +738,27 @@ void EdenEditor::layout()
         micLed.setBounds (ma.removeFromLeft (22).withSizeKeepingCentre (18, 18).translated (0, -24));
         for (auto* k : { &micGain, &micDrive, &bodyTone, &bodyRes }) k->setBounds (ma.removeFromLeft (kw).withSizeKeepingCentre (kw, kh));
         ma.removeFromLeft (10);
-        contactEq.setBounds (ma.removeFromLeft (120).withSizeKeepingCentre (120, 38));
-        if (bypass) { ma.removeFromLeft (16); bypass->setBounds (ma.removeFromLeft (110).withSizeKeepingCentre (110, 38)); }
+        contactEq.setBounds (ma.removeFromLeft (eden::isFx ? 104 : 120).withSizeKeepingCentre (eden::isFx ? 104 : 120, 38));
+        if (bypass)
+        {
+            ma.removeFromLeft (12);
+            bypass->setBounds (ma.removeFromLeft (96).withSizeKeepingCentre (96, 38));
+            // resonator block on the right of the input strip
+            resArea = { ma.getX() + 14, micArea.getY() + 6, micArea.getRight() - ma.getX() - 20, micArea.getHeight() - 12 };
+            auto ra = resArea.reduced (8, 0).withTrimmedTop (24).withTrimmedBottom (2);
+            auto colA = ra.removeFromLeft (112);
+            resOn->setBounds (colA.removeFromTop (colA.getHeight() / 2).withSizeKeepingCentre (108, 32));
+            resObject->setBounds (colA.withSizeKeepingCentre (108, 28));
+            ra.removeFromLeft (6);
+            auto colB = ra.removeFromLeft (104);
+            auto rowB = colB.removeFromTop (colB.getHeight() / 2);
+            resKey->setBounds (rowB.removeFromLeft (50).withSizeKeepingCentre (48, 28));
+            resOct->setBounds (rowB.withSizeKeepingCentre (50, 28));
+            resChord->setBounds (colB.withSizeKeepingCentre (102, 28));
+            ra.removeFromLeft (6);
+            const int rk = std::min (80, ra.getWidth() / 3);
+            for (auto* k : { resDecay.get(), resMaterial.get(), resMix.get() }) k->setBounds (ra.removeFromLeft (rk).withSizeKeepingCentre (rk, 112));
+        }
     }
 
     // ---- alters
@@ -671,9 +782,23 @@ void EdenEditor::paintContent (Graphics& g)
     };
     if (! eden::isFx)
     {
-        section (gardenArea, "GARDEN PANELS");
+        section (gardenArea, "GARDEN");
+        if (page != 0)
+        {
+            for (auto& sec : pageSections[page])
+            {
+                g.setColour (pal::panelHi); g.fillRoundedRectangle (sec.first.toFloat(), 8.0f);
+                g.setColour (pal::text.withAlpha (0.8f)); g.setFont (pal::font (12.5f, true));
+                g.drawText (sec.second, sec.first.getX() + 10, sec.first.getY() + 4, sec.first.getWidth() - 12, 16, Justification::centredLeft);
+            }
+            if (proc.getParam ("engine") < 0.5f)
+            {
+                g.setColour (pal::copperHi); g.setFont (pal::font (14.0f, true));
+                g.drawText ("Garden engine only: switch Engine to Garden to use these", gardenArea.getX() + 360, gardenArea.getY() + 6, 460, 20, Justification::centredLeft);
+            }
+        }
         const char* names[] = { "I  STRINGS", "II  SPRINGS", "III  PLATES", "IV  SAMPLE" };
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < 4 && page == 0; ++i)
         {
             g.setColour (pal::panelHi); g.fillRoundedRectangle (panelCards[i].toFloat(), 8.0f);
             g.setColour (pal::text.withAlpha (0.8f)); g.setFont (pal::font (13.0f, true));
@@ -682,7 +807,13 @@ void EdenEditor::paintContent (Graphics& g)
         section (playArea, "PLAY");
         section (micArea, "CONTACT MIC");
     }
-    else section (inputArea, "INPUT");
+    else
+    {
+        section (inputArea, "INPUT");
+        g.setColour (pal::panelHi); g.fillRoundedRectangle (resArea.toFloat(), 8.0f);
+        g.setColour (pal::text.withAlpha (0.8f)); g.setFont (pal::font (12.5f, true));
+        g.drawText ("RESONATOR: your audio rings garden objects", resArea.getX() + 10, resArea.getY() + 4, resArea.getWidth() - 12, 16, Justification::centredLeft);
+    }
 }
 
 void EdenEditor::paint (Graphics& g) { g.fillAll (pal::bg); }
@@ -721,9 +852,30 @@ void EdenEditor::timerCallback()
         if (samplePanel) samplePanel->refresh();
     }
     if (messageTicks > 0 && --messageTicks == 0) message.setText ({}, dontSendNotification);
+    if (! eden::isFx)
+    {
+        const bool garden = proc.getParam ("engine") > 0.5f;
+        if (garden != shownGarden)
+        {
+            shownGarden = garden;
+            for (int pg = 1; pg < 3; ++pg) for (auto* c : pageComps[pg]) c->setAlpha (garden ? 1.0f : 0.4f);
+            content.repaint();
+        }
+    }
     undoBtn.setEnabled (proc.canUndo());
     redoBtn.setEnabled (proc.canRedo());
     proc.collectGarbage();
+}
+
+void EdenEditor::showPage (int pg)
+{
+    page = std::clamp (pg, 0, 2);
+    for (int i = 0; i < 3; ++i)
+    {
+        for (auto* c : pageComps[i]) c->setVisible (i == page);
+        pageTabs[i]->setToggleState (i == page, dontSendNotification);
+    }
+    content.repaint();
 }
 
 void EdenEditor::doUndo (bool redo)

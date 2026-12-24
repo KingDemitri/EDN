@@ -55,7 +55,7 @@ static void scene (Out& out, const char* label, Params p, const std::vector<Ev>&
         for (auto& q : pend)
         {
             if (q.on >= pos && q.on < pos + n) e.noteOn (q.note, q.vel, p);
-            if (q.off >= pos && q.off < pos + n) e.noteOff (q.note);
+            if (q.off >= pos && q.off < pos + n) e.noteOff (q.note, p);
         }
         e.process (inL ? inL + pos : nullptr, inR ? inR + pos : nullptr, L.data() + pos, R.data() + pos, n, p, 110.0f);
     }
@@ -87,6 +87,7 @@ static std::vector<Ev> motif (float start, float step, std::initializer_list<int
 static Params basePanels()
 {
     Params p;
+    p.engineMode = kClassic; // these previews are the Classic engine
     for (auto& a : p.alter) a.on = 0;
     p.panels.strings = 0; p.panels.springs = 0; p.panels.plates = 0; p.panels.sample = 0;
     p.contactEq = 1; p.bodyRes = 0.25f; p.bodyTone = 0.8f; p.micDrive = 0.1f;

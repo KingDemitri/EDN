@@ -26,6 +26,9 @@ namespace eden
 constexpr bool isFx = EDN_FX != 0;
 inline const juce::StringArray& offOn() { static const juce::StringArray a { "Off", "On" }; return a; }
 
+inline const juce::StringArray& noteNames() { static const juce::StringArray a { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }; return a; }
+inline const juce::StringArray& chordNames() { static const juce::StringArray a { "Octaves", "Fifths", "Major", "Minor", "Sus", "Pentatonic" }; return a; }
+
 inline const char* alterPrefix (int a) { static const char* p[] = { "a1_", "a2_", "a3_" }; return p[std::clamp (a, 0, 2)]; }
 inline const char* alterTitle (int a) { static const char* p[] = { "ALTER 1A", "ALTER 1B", "ALTER 2" }; return p[std::clamp (a, 0, 2)]; }
 inline edn::AlterKind alterKind (int a) { return a == 2 ? edn::kAlter2 : edn::kAlter1; }
@@ -102,6 +105,41 @@ inline const std::vector<ParamDef>& paramTable()
             fl (alterId (a, "y"), N + "Y", 0, 100, a == 1 ? 60.0f : 50.0f, 0, "%", [a] (P& p, float x) { p.alter[a].y = x / 100; });
             fl (alterId (a, "filter"), N + "Filter", 0, 100, 50, 0, "%", [a] (P& p, float x) { p.alter[a].filter = x / 100; });
             fl (alterId (a, "clock"), N + "Clock", 0, 100, 100, 0, "%", [a] (P& p, float x) { p.alter[a].clock = x / 100; });
+        }
+        // ---- Garden engine (physical models; instrument only). Appended, so older automation keeps its place.
+        if (! isFx)
+        {
+            ch ("engine", "Engine", { "Classic", "Garden" }, 1, [idx] (P& p, float x) { p.engineMode = idx (x); });
+            ch ("mallet", "Mallet", { "Felt", "Rubber", "Wood", "Metal" }, 0, [idx] (P& p, float x) { p.garden.mallet = idx (x); });
+            fl ("pressure", "Bow Pressure", 0, 100, 50, 0, "%", [] (P& p, float x) { p.garden.pressure = x / 100; });
+            fl ("wind", "Wind Speed", 0, 100, 40, 0, "%", [] (P& p, float x) { p.garden.wind = x / 100; });
+            fl ("gust", "Gusts", 0, 100, 30, 0, "%", [] (P& p, float x) { p.garden.gust = x / 100; });
+            fl ("hitPos", "Hit Position", 0, 100, 28, 0, "%", [] (P& p, float x) { p.garden.hitPos = x / 100; });
+            fl ("micPos", "Mic Position", 0, 100, 30, 0, "%", [] (P& p, float x) { p.garden.micPos = x / 100; });
+            fl ("stiffness", "String Stiffness", 0, 100, 15, 0, "%", [] (P& p, float x) { p.garden.stiffness = x / 100; });
+            fl ("glide", "String Glide", 0, 100, 25, 0, "%", [] (P& p, float x) { p.garden.glide = x / 100; });
+            fl ("boing", "Spring Boing", 0, 100, 35, 0, "%", [] (P& p, float x) { p.garden.boing = x / 100; });
+            fl ("wobble", "Bar Wobble", 0, 100, 30, 0, "%", [] (P& p, float x) { p.garden.wobble = x / 100; });
+            ch ("shape", "Plate Shape", { "Plate", "Bowl", "Bell", "Membrane", "Tube" }, 0, [idx] (P& p, float x) { p.garden.shape = idx (x); });
+            fl ("tone", "Tone", 0, 100, 50, 0, "%", [] (P& p, float x) { p.garden.tone = x / 100; });
+            fl ("box", "Box", 0, 100, 50, 0, "%", [] (P& p, float x) { p.garden.box = x / 100; });
+            fl ("coupling", "Coupling", 0, 100, 30, 0, "%", [] (P& p, float x) { p.garden.coupling = x / 100; });
+            fl ("sympathy", "Sympathy", 0, 100, 0, 0, "%", [] (P& p, float x) { p.garden.sympathy = x / 100; });
+            ch ("symKey", "Sympathy Key", noteNames(), 0, [idx] (P& p, float x) { p.garden.symKey = idx (x); });
+            ch ("symChord", "Sympathy Tuning", chordNames(), 1, [idx] (P& p, float x) { p.garden.symChord = idx (x); });
+            fl ("rattle", "Rattle", 0, 100, 0, 0, "%", [] (P& p, float x) { p.garden.rattle = x / 100; });
+            ch ("smpMode", "Sample Mode", { "Play", "Object", "Both" }, 0, [idx] (P& p, float x) { p.garden.smpMode = idx (x); });
+        }
+        else
+        {
+            ch ("resOn", "Resonator", offOn(), 0, [idx] (P& p, float x) { p.res.on = idx (x); });
+            ch ("resObject", "Resonator Object", { "Strings", "Bars", "Plate", "Bowl", "Bell" }, 0, [idx] (P& p, float x) { p.res.object = idx (x); });
+            ch ("resKey", "Resonator Key", noteNames(), 0, [idx] (P& p, float x) { p.res.key = idx (x); });
+            ch ("resOct", "Resonator Octave", { "1", "2", "3", "4", "5", "6" }, 2, [idx] (P& p, float x) { p.res.octave = idx (x) + 1; });
+            ch ("resChord", "Resonator Tuning", chordNames(), 1, [idx] (P& p, float x) { p.res.chord = idx (x); });
+            fl ("resDecay", "Resonator Decay", 0.1f, 20.0f, 3.0f, 3.0f, "s", [] (P& p, float x) { p.res.decay = x; });
+            fl ("resMaterial", "Resonator Material", 0, 100, 60, 0, "%", [] (P& p, float x) { p.res.material = x / 100; });
+            fl ("resMix", "Resonator Mix", 0, 100, 50, 0, "%", [] (P& p, float x) { p.res.mix = x / 100; });
         }
         if (isFx)
             ch ("bypass", "Bypass", offOn(), 0, [] (P&, float) {});

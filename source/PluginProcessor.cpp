@@ -95,7 +95,7 @@ void EdenProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     dry.setSize (2, block);
     bypassMix = (bypassRaw != nullptr && bypassRaw->load() > 0.5f) ? 1.0f : 0.0f;
     const juce::SpinLock::ScopedLockType l (sampleLock);
-    engine.getPanels().setSample (pendingSample);
+    engine.setSample (pendingSample);
     sampleDirty = false;
 }
 
@@ -127,7 +127,7 @@ void EdenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
     if (sampleDirty.load())
     {
         const juce::SpinLock::ScopedTryLockType l (sampleLock);
-        if (l.isLocked()) { engine.getPanels().setSample (pendingSample); sampleDirty = false; }
+        if (l.isLocked()) { engine.setSample (pendingSample); sampleDirty = false; }
     }
 
     float bpm = 120.0f;
@@ -181,7 +181,7 @@ void EdenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
             for (int i = 0; i < z1 + z2; ++i)
             {
                 const auto& e = uiNotes[(size_t) (i < z1 ? s1 + i : s2 + i - z1)];
-                if (e.second) engine.noteOn (e.first, 0.8f, params); else engine.noteOff (e.first);
+                if (e.second) engine.noteOn (e.first, 0.8f, params); else engine.noteOff (e.first, params);
             }
             uiNoteFifo.finishedRead (z1 + z2);
         }
@@ -190,8 +190,8 @@ void EdenProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
             const auto msg = m.getMessage();
             renderTo (juce::jlimit (pos, n, m.samplePosition));
             if (msg.isNoteOn()) engine.noteOn (msg.getNoteNumber(), msg.getFloatVelocity(), params);
-            else if (msg.isNoteOff()) engine.noteOff (msg.getNoteNumber());
-            else if (msg.isAllNotesOff() || msg.isAllSoundOff()) engine.allNotesOff();
+            else if (msg.isNoteOff()) engine.noteOff (msg.getNoteNumber(), params);
+            else if (msg.isAllNotesOff() || msg.isAllSoundOff()) engine.allNotesOff (params);
         }
         renderTo (n);
         midi.clear();
@@ -242,6 +242,7 @@ bool EdenProcessor::loadSampleFromBuffer (const juce::AudioBuffer<float>& b, dou
     else s->r = s->l;
     for (auto* v : { &s->l, &s->r }) for (auto& x : *v) if (! std::isfinite (x)) x = 0.0f;
     s->pitch = edn::detectPitch (s->l, s->r, sampleRate); // message thread, once per load
+    s->modes = edn::analyzeModes (s->l, s->r, sampleRate);
 
     // keep a FLAC copy so the sample is saved inside the project
     juce::MemoryBlock flac;
@@ -309,40 +310,77 @@ const std::vector<EdenProcessor::FactoryPreset>& EdenProcessor::factoryPresets()
 {
     // values are plain parameter values, applied on top of the defaults
     static const std::vector<FactoryPreset> instrument = {
-        { "Plucked Garden", "First Light", { { "outGain", 1.5f } } },
-        { "Plucked Garden", "Harp Wires", { { "outGain", -1.0f }, { "strings", 90 }, { "springs", 20 }, { "plates", 20 }, { "hardness", 45 }, { "decay", 5 },
+        // ---- Garden engine (physical models)
+        { "Garden Strings", "Wire Garden", { { "outGain", 2.0f }, { "strings", 85 }, { "springs", 30 }, { "plates", 25 }, { "box", 55 }, { "coupling", 40 },
+                                             { "sympathy", 25 }, { "a1_mix", 25 }, { "a2_mix", 30 } } },
+        { "Garden Strings", "Bowed Wires", { { "outGain", -3.9f }, { "excite", 2 }, { "strings", 90 }, { "springs", 20 }, { "plates", 0 }, { "pressure", 55 },
+                                             { "attack", 250 }, { "release", 2.5f }, { "box", 60 }, { "sympathy", 35 }, { "a1_on", 0 }, { "a2_mix", 35 } } },
+        { "Garden Strings", "Aeolian", { { "outGain", -6.0f }, { "excite", 3 }, { "strings", 90 }, { "springs", 0 }, { "plates", 0 }, { "wind", 45 }, { "gust", 55 },
+                                         { "attack", 800 }, { "release", 3 }, { "box", 50 }, { "sympathy", 40 }, { "a1_on", 0 },
+                                         { "a2_mode", 3 }, { "a2_x", 70 }, { "a2_mix", 35 } } },
+        { "Garden Strings", "Koto Box", { { "outGain", 5.2f }, { "strings", 90 }, { "springs", 0 }, { "plates", 0 }, { "hardness", 70 }, { "hitPos", 12 },
+                                          { "stiffness", 30 }, { "glide", 55 }, { "box", 70 }, { "coupling", 60 }, { "a1_on", 0 }, { "a2_mix", 20 } } },
+        { "Garden Strings", "Sitar Buzz", { { "outGain", 2.8f }, { "strings", 90 }, { "springs", 0 }, { "plates", 0 }, { "rattle", 55 }, { "sympathy", 60 },
+                                            { "hitPos", 10 }, { "box", 45 }, { "a1_on", 0 }, { "a2_mix", 20 } } },
+        { "Bars and Springs", "Sprout Bars", { { "outGain", -2.1f }, { "excite", 1 }, { "mallet", 2 }, { "strings", 0 }, { "springs", 90 }, { "plates", 0 },
+                                               { "boing", 45 }, { "wobble", 45 }, { "material", 70 } } },
+        { "Bars and Springs", "Spring Boing", { { "outGain", -3.5f }, { "excite", 1 }, { "mallet", 1 }, { "strings", 0 }, { "springs", 90 }, { "plates", 0 },
+                                                { "boing", 85 }, { "wobble", 60 }, { "a1_on", 0 } } },
+        { "Bars and Springs", "Rattle Sprouts", { { "outGain", -3.0f }, { "excite", 1 }, { "mallet", 3 }, { "strings", 0 }, { "springs", 85 }, { "plates", 0 },
+                                                  { "rattle", 60 }, { "boing", 40 } } },
+        { "Bars and Springs", "Bowed Bars", { { "outGain", -5.2f }, { "excite", 2 }, { "strings", 0 }, { "springs", 90 }, { "plates", 0 }, { "pressure", 65 },
+                                              { "attack", 200 }, { "material", 85 }, { "a1_on", 0 }, { "a2_mix", 35 } } },
+        { "Bowls and Bells", "Singing Bowl", { { "outGain", -5.4f }, { "excite", 1 }, { "strings", 0 }, { "springs", 0 }, { "plates", 95 }, { "shape", 1 },
+                                               { "material", 95 }, { "decay", 10 }, { "box", 30 }, { "a1_on", 0 }, { "a2_mix", 25 } } },
+        { "Bowls and Bells", "Bowed Bowl", { { "outGain", 12.0f }, { "excite", 2 }, { "strings", 0 }, { "springs", 0 }, { "plates", 95 }, { "shape", 1 },
+                                             { "material", 95 }, { "decay", 10 }, { "pressure", 60 }, { "attack", 400 }, { "release", 4 },
+                                             { "a1_on", 0 }, { "a2_mix", 25 } } },
+        { "Bowls and Bells", "Garden Bell", { { "outGain", -5.5f }, { "excite", 1 }, { "mallet", 3 }, { "strings", 0 }, { "springs", 0 }, { "plates", 90 },
+                                              { "shape", 2 }, { "material", 90 }, { "decay", 8 }, { "a2_mix", 30 } } },
+        { "Bowls and Bells", "Gong Membrane", { { "outGain", -4.7f }, { "excite", 1 }, { "strings", 0 }, { "springs", 0 }, { "plates", 90 }, { "shape", 3 },
+                                                { "material", 60 }, { "decay", 5 }, { "box", 60 } } },
+        { "Bowls and Bells", "Glass Tubes", { { "outGain", -0.2f }, { "excite", 1 }, { "mallet", 2 }, { "strings", 0 }, { "springs", 0 }, { "plates", 85 },
+                                              { "shape", 4 }, { "material", 80 }, { "tone", 70 } } },
+        { "The Box", "Whole Garden", { { "outGain", -0.7f }, { "strings", 70 }, { "springs", 60 }, { "plates", 50 }, { "box", 85 }, { "coupling", 70 },
+                                       { "sympathy", 50 }, { "rattle", 15 } } },
+        { "The Box", "Sympathy Drone", { { "outGain", 0.8f }, { "excite", 2 }, { "strings", 60 }, { "springs", 0 }, { "plates", 40 }, { "box", 70 },
+                                         { "sympathy", 85 }, { "symChord", 2 }, { "attack", 600 }, { "release", 4 }, { "a1_on", 0 } } },
+        { "The Box", "Wind Through Garden", { { "outGain", -7.2f }, { "excite", 3 }, { "strings", 70 }, { "springs", 40 }, { "plates", 40 }, { "wind", 60 },
+                                              { "gust", 70 }, { "box", 70 }, { "sympathy", 50 }, { "attack", 500 }, { "release", 3 } } },
+        { "Classic Plucked Garden", "First Light", { { "engine", 0.0f }, { "outGain", 1.5f } } },
+        { "Classic Plucked Garden", "Harp Wires", { { "engine", 0.0f }, { "outGain", -1.0f }, { "strings", 90 }, { "springs", 20 }, { "plates", 20 }, { "hardness", 45 }, { "decay", 5 },
                                             { "a1_mode", 1 }, { "a1_mix", 35 }, { "a1_x", 40 }, { "a1_y", 45 }, { "a2_mix", 30 } } },
-        { "Plucked Garden", "Kalimba Box", { { "outGain", 6.5f }, { "strings", 30 }, { "springs", 0 }, { "plates", 90 }, { "material", 15 }, { "excite", 1 },
+        { "Classic Plucked Garden", "Kalimba Box", { { "engine", 0.0f }, { "outGain", 6.5f }, { "strings", 30 }, { "springs", 0 }, { "plates", 90 }, { "material", 15 }, { "excite", 1 },
                                              { "hardness", 65 }, { "decay", 1.5f }, { "a1_mode", 5 }, { "a1_x", 79 }, { "a1_y", 40 }, { "a1_mix", 25 },
                                              { "a2_x", 40 }, { "a2_mix", 25 } } },
-        { "Plucked Garden", "Glass Harp", { { "strings", 85 }, { "springs", 35 }, { "plates", 25 }, { "material", 90 }, { "hardness", 80 },
+        { "Classic Plucked Garden", "Glass Harp", { { "engine", 0.0f }, { "strings", 85 }, { "springs", 35 }, { "plates", 25 }, { "material", 90 }, { "hardness", 80 },
                                             { "decay", 7 }, { "a1_mode", 3 }, { "a1_x", 70 }, { "a1_y", 45 }, { "a1_mix", 35 },
                                             { "a2_mode", 2 }, { "a2_x", 55 }, { "a2_mix", 30 } } },
-        { "Bowed and Blown", "Bowed Brass", { { "outGain", -1.0f }, { "excite", 2 }, { "plates", 90 }, { "material", 85 }, { "strings", 40 }, { "springs", 30 },
+        { "Classic Bowed and Blown", "Bowed Brass", { { "engine", 0.0f }, { "outGain", -1.0f }, { "excite", 2 }, { "plates", 90 }, { "material", 85 }, { "strings", 40 }, { "springs", 30 },
                                               { "attack", 300 }, { "release", 2.5f }, { "a1_on", 0 }, { "a2_mode", 3 }, { "a2_x", 70 }, { "a2_y", 50 },
                                               { "a2_mix", 40 }, { "a3_on", 1 }, { "a3_mode", 2 }, { "a3_mix", 30 }, { "routing", 1 } } },
-        { "Bowed and Blown", "Wind Garden", { { "outGain", 0.5f }, { "excite", 3 }, { "strings", 60 }, { "springs", 60 }, { "plates", 50 }, { "attack", 600 },
+        { "Classic Bowed and Blown", "Wind Garden", { { "engine", 0.0f }, { "outGain", 0.5f }, { "excite", 3 }, { "strings", 60 }, { "springs", 60 }, { "plates", 50 }, { "attack", 600 },
                                               { "release", 3 }, { "a1_mode", 1 }, { "a1_mix", 40 }, { "a2_x", 85 }, { "a2_mix", 45 } } },
-        { "Bowed and Blown", "Drone Field", { { "outGain", 3.0f }, { "excite", 2 }, { "decay", 12 }, { "release", 5 }, { "attack", 1200 }, { "a3_on", 1 },
+        { "Classic Bowed and Blown", "Drone Field", { { "engine", 0.0f }, { "outGain", 3.0f }, { "excite", 2 }, { "decay", 12 }, { "release", 5 }, { "attack", 1200 }, { "a3_on", 1 },
                                               { "a3_mode", 1 }, { "a3_x", 92 }, { "a3_mix", 45 }, { "a1_x", 60 }, { "a1_y", 70 }, { "a1_mix", 30 },
                                               { "a2_mode", 3 }, { "a2_mix", 35 } } },
-        { "Metal and Springs", "Coil Twang", { { "outGain", -3.0f }, { "springs", 95 }, { "strings", 20 }, { "plates", 0 }, { "hardness", 70 },
+        { "Classic Metal and Springs", "Coil Twang", { { "engine", 0.0f }, { "outGain", -3.0f }, { "springs", 95 }, { "strings", 20 }, { "plates", 0 }, { "hardness", 70 },
                                                { "a1_mode", 4 }, { "a1_mix", 40 }, { "a1_x", 35 }, { "a1_y", 50 }, { "a1_filter", 55 }, { "a2_mix", 25 } } },
-        { "Metal and Springs", "Struck Rods", { { "outGain", -3.0f }, { "excite", 1 }, { "springs", 80 }, { "plates", 50 }, { "strings", 30 }, { "material", 80 },
+        { "Classic Metal and Springs", "Struck Rods", { { "engine", 0.0f }, { "outGain", -3.0f }, { "excite", 1 }, { "springs", 80 }, { "plates", 50 }, { "strings", 30 }, { "material", 80 },
                                                 { "hardness", 80 }, { "decay", 6 }, { "a1_on", 0 }, { "a2_x", 70 }, { "a2_mix", 35 } } },
-        { "Metal and Springs", "Scrap Bells", { { "outGain", -5.0f }, { "excite", 1 }, { "springs", 70 }, { "plates", 70 }, { "strings", 20 }, { "material", 100 },
+        { "Classic Metal and Springs", "Scrap Bells", { { "engine", 0.0f }, { "outGain", -5.0f }, { "excite", 1 }, { "springs", 70 }, { "plates", 70 }, { "strings", 20 }, { "material", 100 },
                                                 { "micDrive", 40 }, { "a1_mode", 4 }, { "a1_mix", 30 }, { "a1_x", 50 }, { "a1_y", 30 } } },
-        { "Alter Worlds", "Reverse Bloom", { { "outGain", 1.0f }, { "a3_on", 1 }, { "a3_mode", 3 }, { "a3_mix", 55 }, { "a3_x", 45 }, { "a3_y", 55 },
+        { "Classic Alter Worlds", "Reverse Bloom", { { "engine", 0.0f }, { "outGain", 1.0f }, { "a3_on", 1 }, { "a3_mode", 3 }, { "a3_mix", 55 }, { "a3_x", 45 }, { "a3_y", 55 },
                                              { "a1_mode", 1 }, { "a1_mix", 35 }, { "a2_mix", 40 } } },
-        { "Alter Worlds", "Stretched Time", { { "outGain", 2.0f }, { "a3_on", 1 }, { "a3_mode", 4 }, { "a3_mix", 60 }, { "a3_x", 70 }, { "a3_y", 60 },
+        { "Classic Alter Worlds", "Stretched Time", { { "engine", 0.0f }, { "outGain", 2.0f }, { "a3_on", 1 }, { "a3_mode", 4 }, { "a3_mix", 60 }, { "a3_x", 70 }, { "a3_y", 60 },
                                               { "a1_on", 0 }, { "a2_mix", 35 } } },
-        { "Alter Worlds", "Low Clock Haze", { { "outGain", 2.5f }, { "a1_clock", 40 }, { "a1_mix", 40 }, { "a1_y", 65 }, { "a2_clock", 55 }, { "a2_mix", 40 } } },
-        { "Alter Worlds", "Shimmer Cathedral", { { "outGain", 2.0f }, { "a1_on", 0 }, { "a2_mode", 3 }, { "a2_x", 85 }, { "a2_y", 70 }, { "a2_mix", 50 },
+        { "Classic Alter Worlds", "Low Clock Haze", { { "engine", 0.0f }, { "outGain", 2.5f }, { "a1_clock", 40 }, { "a1_mix", 40 }, { "a1_y", 65 }, { "a2_clock", 55 }, { "a2_mix", 40 } } },
+        { "Classic Alter Worlds", "Shimmer Cathedral", { { "engine", 0.0f }, { "outGain", 2.0f }, { "a1_on", 0 }, { "a2_mode", 3 }, { "a2_x", 85 }, { "a2_y", 70 }, { "a2_mix", 50 },
                                                  { "a3_on", 1 }, { "a3_mode", 2 }, { "a3_mix", 30 } } },
-        { "Glitch", "Stutter Garden", { { "outGain", 0.5f }, { "a1_mode", 6 }, { "a1_mix", 100 }, { "a1_y", 70 }, { "sync", 1 }, { "a2_mix", 25 } } },
-        { "Glitch", "Broken Tape", { { "outGain", 4.5f }, { "a3_on", 1 }, { "a3_mode", 6 }, { "a3_mix", 70 }, { "a3_x", 70 }, { "a1_mode", 5 }, { "a1_x", 25 },
+        { "Classic Glitch", "Stutter Garden", { { "engine", 0.0f }, { "outGain", 0.5f }, { "a1_mode", 6 }, { "a1_mix", 100 }, { "a1_y", 70 }, { "sync", 1 }, { "a2_mix", 25 } } },
+        { "Classic Glitch", "Broken Tape", { { "engine", 0.0f }, { "outGain", 4.5f }, { "a3_on", 1 }, { "a3_mode", 6 }, { "a3_mix", 70 }, { "a3_x", 70 }, { "a1_mode", 5 }, { "a1_x", 25 },
                                      { "a1_y", 50 }, { "a1_mix", 30 } } },
-        { "Glitch", "Octave Rain", { { "outGain", 1.0f }, { "a3_on", 1 }, { "a3_mode", 5 }, { "a3_x", 100 }, { "a3_y", 40 }, { "a3_mix", 40 },
+        { "Classic Glitch", "Octave Rain", { { "engine", 0.0f }, { "outGain", 1.0f }, { "a3_on", 1 }, { "a3_mode", 5 }, { "a3_x", 100 }, { "a3_y", 40 }, { "a3_mix", 40 },
                                      { "a1_mode", 1 }, { "a1_y", 80 }, { "a1_mix", 40 } } },
     };
     static const std::vector<FactoryPreset> fx = {
@@ -360,6 +398,13 @@ const std::vector<EdenProcessor::FactoryPreset>& EdenProcessor::factoryPresets()
         { "Pitch", "Fifth Cascade", { { "a1_mode", 5 }, { "a1_x", 79 }, { "a1_y", 60 }, { "a1_mix", 35 }, { "a2_on", 0 } } },
         { "Pitch", "Octave Down", { { "a1_on", 0 }, { "a2_on", 0 }, { "a3_on", 1 }, { "a3_mode", 5 }, { "a3_x", 0 }, { "a3_mix", 50 } } },
         { "Pitch", "Grain Choir", { { "outGain", 2.0f }, { "a1_mode", 1 }, { "a1_y", 80 }, { "a1_mix", 50 }, { "a2_mix", 35 } } },
+        { "Resonator", "Ringing Strings", { { "resOn", 1 }, { "resObject", 0 }, { "resChord", 1 }, { "resDecay", 4 }, { "resMix", 45 },
+                                            { "a1_on", 0 }, { "a2_mix", 25 } } },
+        { "Resonator", "Bar Resonance", { { "resOn", 1 }, { "resObject", 1 }, { "resChord", 2 }, { "resDecay", 3 }, { "resMix", 40 }, { "a1_on", 0 } } },
+        { "Resonator", "Bowl Halo", { { "resOn", 1 }, { "resObject", 3 }, { "resChord", 0 }, { "resDecay", 8 }, { "resMaterial", 90 },
+                                      { "resMix", 40 }, { "a1_on", 0 } } },
+        { "Resonator", "Bell Drone", { { "outGain", -11.0f }, { "resOn", 1 }, { "resObject", 4 }, { "resChord", 3 }, { "resDecay", 10 }, { "resMix", 35 },
+                                       { "a1_on", 0 }, { "a2_mix", 20 } } },
     };
     return eden::isFx ? fx : instrument;
 }
@@ -443,7 +488,8 @@ void EdenProcessor::applyStateTree (const juce::ValueTree& root, bool withSample
     for (auto& d : eden::paramTable())
     {
         if (d.id == "bypass") continue;
-        const float v = paramTree.isValid() && paramTree.hasProperty (d.id) ? (float) paramTree.getProperty (d.id) : eden::defaultFor (d);
+        float v = paramTree.isValid() && paramTree.hasProperty (d.id) ? (float) paramTree.getProperty (d.id) : eden::defaultFor (d);
+        if (d.id == "engine" && paramTree.isValid() && ! paramTree.hasProperty ("engine")) v = 0.0f; // saved before the Garden engine: keep the Classic sound
         setParam (d.id, v);
     }
     if (! eden::isFx && withSample)

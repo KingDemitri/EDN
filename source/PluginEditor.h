@@ -47,6 +47,15 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> att;
 };
 
+// a choice parameter as a drop-down
+class ChoiceBox : public juce::ComboBox
+{
+public:
+    ChoiceBox (juce::AudioProcessorValueTreeState&, const juce::String& id);
+private:
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> att;
+};
+
 // a choice parameter as a row of buttons
 class Segmented : public juce::Component
 {
@@ -191,6 +200,21 @@ private:
     ParamToggle contactEq;
     PeakLed micLed;
     std::unique_ptr<ParamToggle> bypass;
+    // Garden engine pages (instrument)
+    void showPage (int p);
+    int page = 0;
+    std::unique_ptr<Segmented> engineSel, smpMode;
+    juce::OwnedArray<juce::TextButton> pageTabs;
+    std::unique_ptr<ChoiceBox> malletBox, shapeBox, symKeyBox, symChordBox;
+    juce::OwnedArray<Knob> physKnobs, boxKnobs;
+    std::vector<juce::Component*> pageComps[3];
+    std::vector<std::pair<juce::Rectangle<int>, juce::String>> pageSections[3];
+    bool shownGarden = true;
+    // EDN FX resonator
+    std::unique_ptr<ParamToggle> resOn;
+    std::unique_ptr<ChoiceBox> resObject, resKey, resOct, resChord;
+    std::unique_ptr<Knob> resDecay, resMaterial, resMix;
+    juce::Rectangle<int> resArea;
     juce::OwnedArray<AlterPanel> alters;
     juce::Label message;
     UndoArrowButton undoBtn { false }, redoBtn { true };

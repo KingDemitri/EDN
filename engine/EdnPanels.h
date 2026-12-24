@@ -1,7 +1,7 @@
 // Eden garden panels: Strings, Springs, Plates and the Sample panel, as MIDI voices.
 #pragma once
 #include "EdnDsp.h"
-#include "EdnPitch.h"
+#include "EdnModes.h"
 #include <memory>
 
 namespace edn
@@ -12,7 +12,8 @@ struct SampleData
 {
     std::vector<float> l, r;
     double sampleRate = 48000.0;
-    PitchInfo pitch; // filled in when the sample loads
+    PitchInfo pitch;     // filled in when the sample loads
+    LearnedModes modes;  // the sample as a playable object (Garden engine, Panel IV "Object")
     size_t length() const { return l.size(); }
 };
 
